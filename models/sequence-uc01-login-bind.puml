@@ -1,0 +1,60 @@
+@startuml sequence-uc01-login-bind
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 150
+
+title 「顺手带」分析级顺序图 — UC-01 校园账号登录并绑定楼栋（US-01）
+
+actor "委托学生\n(SH-01)" as User
+boundary "登录绑定页\n(AuthBindPage)" as UI
+control "认证绑定控制\n(AuthBindController)" as Ctrl
+boundary "校园认证网关\n(CampusAuthGateway)" as Auth
+entity "宿舍楼栋\n(Building)" as Bldg
+entity "学生用户\n(StudentUser)" as Student
+
+User -> UI : 使用校园账号发起登录
+activate UI
+
+UI -> Ctrl : loginAndFetchBuilding(account, credential)
+activate Ctrl
+
+Ctrl -> Auth : 核验校园账号并获取学籍楼栋
+activate Auth
+Auth --> Ctrl : 返回认证通过与学籍楼栋（如「朋园7号楼」）
+deactivate Auth
+
+Ctrl -> Bldg : 校验楼栋是否在白名单且处于启用状态
+activate Bldg
+Bldg --> Ctrl : 返回白名单校验结果
+deactivate Bldg
+
+alt 学籍楼栋不在白名单或已停用
+  Ctrl --> UI : 拒绝绑定（当前楼栋未开放代取）
+  UI --> User : 提示暂不支持该楼栋
+else 楼栋校验通过
+  Ctrl --> UI : 返回学籍楼栋并请求确认
+  UI --> User : 展示所属楼栋信息
+
+  User -> UI : 点击确认绑定该楼栋
+  UI -> Ctrl : confirmBindBuilding(userId, buildingId)
+
+  Ctrl -> Student : 保存绑定楼栋并授予「仅本楼」权限
+  activate Student
+  Student --> Ctrl : 绑定完成
+  deactivate Student
+
+  Ctrl --> UI : 返回绑定成功并进入本楼首页
+  UI --> User : 仅可发布和查看本楼代取需求
+end
+
+deactivate Ctrl
+deactivate UI
+
+note over UI, Student
+  未绑定拦截（US-01 场景 2）：
+  若学生尚未绑定楼栋即尝试发布或接单，
+  系统直接拒绝并引导跳转至登录绑定页完成绑定。
+end note
+
+@enduml

@@ -1,0 +1,66 @@
+@startuml sequence-uc04-publish-order
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 150
+
+title 「顺手带」分析级顺序图 — UC-04 发布代取需求并支付悬赏（US-02 ~ US-05）
+
+actor "委托学生\n(SH-01)" as User
+boundary "委托发布页\n(PublishOrderPage)" as UI
+control "委托发布控制\n(OrderPublishController)" as Ctrl
+entity "学生用户\n(StudentUser)" as Student
+boundary "支付托管网关\n(PaymentEscrowGateway)" as Pay
+entity "代取订单\n(DeliveryOrder)" as Order
+
+User -> UI : 填写取餐点、取餐凭证、寝室号、\n悬赏金额与接单时限并提交
+activate UI
+
+UI -> Ctrl : submitPublishRequest(userId, orderForm)
+activate Ctrl
+
+Ctrl -> Student : 核验已绑定本楼且可用余额 ≥ 悬赏
+activate Student
+Student --> Ctrl : 返回绑定状态与余额核验结果
+deactivate Student
+
+Ctrl -> Ctrl : 校验凭证/寝室/时限非空\n且报酬在允许区间
+
+alt 参数校验失败 / 未绑定楼栋 / 可用余额不足
+  Ctrl --> UI : 拒绝发布并返回具体原因
+  UI --> User : 高亮提示错误（不扣款、不建单）
+else 校验全部通过
+  Ctrl -> Pay : freezeReward(userId, amount, idempotencyKey)
+  activate Pay
+  Pay --> Ctrl : 返回冻结结果与外部交易号
+  deactivate Pay
+
+  alt 支付超时或冻结失败
+    Ctrl --> UI : 返回支付失败原因（不生成订单）
+    UI --> User : 提示支付失败并支持重试
+  else 悬赏冻结成功
+    Ctrl -> Student : 扣减可用余额转入冻结\n并记录冻结流水
+    activate Student
+    Student --> Ctrl : 冻结记账完成
+    deactivate Student
+
+    Ctrl -> Order : 创建「待接单」订单\n（计算截止时间、写初始状态日志）
+    activate Order
+    Order --> Ctrl : 进入本楼待接池（列表对外脱敏）
+    deactivate Order
+
+    Ctrl --> UI : 返回订单号与剩余倒计时
+    UI --> User : 展示发布成功与倒计时
+  end
+end
+
+deactivate Ctrl
+deactivate UI
+
+note over Order
+  隐私规则（US-03 / US-04 / FR-02）：
+  本楼待接列表仅展示报酬、目标楼层与剩余时间，
+  隐藏取餐凭证与完整寝室号。
+end note
+
+@enduml
