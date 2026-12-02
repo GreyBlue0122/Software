@@ -1,0 +1,53 @@
+@startuml sequence-uc14-submit-appeal
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 150
+
+title 「顺手带」分析级顺序图 — 提交申诉（US-11）
+
+actor "委托学生\n(SH-01)" as Requester
+boundary "订单详情页\n(OrderDetailPage)" as UI
+control "申诉服务\n(AppealService)" as Ctrl
+entity "代取订单\n(DeliveryOrder)" as Order
+entity "申诉单\n(AppealCase)" as Appeal
+control "管理员裁定队列\n(ReviewQueue)" as Queue
+control "通知服务\n(NotificationService)" as Notify
+actor "代取学生\n(SH-02)" as Carrier
+
+Requester -> UI : 选择「没送到门口」或「送错餐」\n填写说明并可上传现场照片
+activate UI
+UI -> Ctrl : submitAppeal(orderId, requesterId,\nreason, description, evidence)
+activate Ctrl
+
+Ctrl -> Order : findForUpdate(orderId)
+activate Order
+Order --> Ctrl : 返回发布人、订单状态与确认收货状态
+
+alt 非发布人，或订单非「已送达」/已确认
+  Ctrl --> UI : 拒绝申诉并返回具体原因
+  UI --> Requester : 提示订单不满足申诉条件
+else 发布人且订单已送达、尚未确认
+  Ctrl -> Ctrl : 校验申诉原因与说明
+  Ctrl -> Ctrl : 开启事务
+  Ctrl -> Appeal : create(orderId, requesterId,\nreason, description, evidence)
+  activate Appeal
+  Appeal --> Ctrl : 返回申诉单编号
+  deactivate Appeal
+  Ctrl -> Order : transition(已送达, 申诉中,\n操作人, 时间戳)
+  Order --> Ctrl : 状态已更新；悬赏仍保持冻结
+  Ctrl -> Queue : enqueue(appealId)
+  Queue --> Ctrl : 已进入管理员裁定队列
+  Ctrl -> Ctrl : 提交事务
+  Ctrl -> Notify : notifyAppealSubmitted(orderId, appealId)
+  Notify --> Requester : 通知申诉已受理
+  Notify --> Carrier : 通知订单进入申诉中
+  Ctrl --> UI : 返回申诉单编号与「申诉中」状态
+  UI --> Requester : 展示申诉已提交，结算暂停
+end
+
+deactivate Order
+deactivate Ctrl
+deactivate UI
+
+@enduml
