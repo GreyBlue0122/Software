@@ -1,0 +1,32 @@
+@startuml state-building-whitelist
+skinparam shadowing false
+skinparam defaultFontName "Microsoft YaHei"
+skinparam state {
+  BackgroundColor #FFFFFF
+  BorderColor #333333
+}
+
+title 「顺手带」状态迁移图 — 宿舍楼栋开通状态（US-21 / UC-03）
+
+[*] --> 未列入
+
+state 未列入
+未列入 : 学生绑定该地点 / 拒绝绑定
+
+state 启用
+启用 : 本楼学生可绑定、发布和接单
+启用 : 管理员可编辑楼栋信息
+
+state 已停用
+已停用 : 学生新发布或新接单 / 拒绝
+已停用 : do / 进行中订单继续履约与结算
+
+未列入 --> 启用 : 管理员新增到允许名单
+启用 --> 已停用 : 管理员停用
+
+note bottom of 已停用
+  停用后不能新发布、不能新接单。
+  进行中订单仍可履约与结算（UC-03）。
+end note
+
+@enduml
