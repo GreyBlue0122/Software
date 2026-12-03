@@ -1,0 +1,59 @@
+@startuml sequence-uc10-withdraw-order
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 150
+
+title 「顺手带」分析级顺序图 — UC-10 撤回待接需求（US-07）
+
+actor "委托学生\n(SH-01)" as User
+boundary "订单详情页\n(OrderDetailPage)" as UI
+control "需求撤回控制\n(OrderWithdrawController)" as Ctrl
+entity "代取订单\n(DeliveryOrder)" as Order
+boundary "支付托管网关\n(PaymentEscrowGateway)" as Pay
+entity "学生用户\n(StudentUser)" as Student
+
+User -> UI : 在订单详情点击「撤回」
+activate UI
+
+UI -> Ctrl : withdrawOrder(orderId, requesterId, idempotencyKey)
+activate Ctrl
+
+Ctrl -> Order : findAndCheckStatus(orderId, requesterId)
+activate Order
+Order --> Ctrl : 返回发布人校验与当前订单状态
+deactivate Order
+
+alt 订单已接单 / 非「待接单」状态
+  Ctrl --> UI : 拒绝撤回（已接单不可撤回，保持冻结）
+  UI --> User : 提示当前订单状态，无法撤回
+else 订单为「待接单」且为本人发布
+  Ctrl -> Order : transitionToWithdrawn(orderId, requesterId, now)
+  activate Order
+  Order --> Ctrl : 状态转「已撤回」、移出待接列表\n（写入状态变更日志）
+  deactivate Order
+
+  Ctrl -> Pay : refundReward(orderId, amount, idempotencyKey)
+  activate Pay
+  Pay --> Ctrl : 返回原路退款结果与外部交易号
+  deactivate Pay
+
+  alt 退款成功
+    Ctrl -> Student : 冻结金额原路退回可用余额\n（记「退回」流水，不扣任何费用）
+    activate Student
+    Student --> Ctrl : 退款记账完成
+    deactivate Student
+
+    Ctrl --> UI : 返回「已撤回」与退款结果
+    UI --> User : 展示撤回成功与悬赏已退回
+  else 退款通道超时或失败
+    Ctrl -> Ctrl : 写入退款重试队列并记录对账差异
+    Ctrl --> UI : 返回「已撤回」（退款处理中）
+    UI --> User : 提示需求已撤回，悬赏将原路退回
+  end
+end
+
+deactivate Ctrl
+deactivate UI
+
+@enduml

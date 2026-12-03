@@ -1,0 +1,59 @@
+@startuml sequence-uc17-track-order
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 150
+
+title 「顺手带」分析级顺序图 — UC-17 查看我的订单与状态跟踪（US-09）
+
+actor "委托学生\n(SH-01)" as User
+boundary "我的订单页\n(MyOrderPage)" as UI
+control "订单跟踪控制\n(OrderTrackingController)" as Ctrl
+entity "学生用户\n(StudentUser)" as Student
+entity "代取订单\n(DeliveryOrder)" as Order
+
+User -> UI : 打开「我的订单」页面
+activate UI
+
+UI -> Ctrl : listMyOrders(userId, buildingId)
+activate Ctrl
+
+Ctrl -> Student : 核验已认证与绑定楼栋
+activate Student
+Student --> Ctrl : 返回用户角色与绑定楼栋
+deactivate Student
+
+Ctrl -> Order : findByOwnerAndBuilding(userId, buildingId)
+activate Order
+Order --> Ctrl : 返回按「进行中 / 待确认 / 已终结」分组的订单\n（含当前状态、最近变更时间与剩余时间）
+deactivate Order
+
+Ctrl --> UI : 返回分组订单列表（已按楼栋与身份过滤）
+UI --> User : 展示订单列表与最新状态
+
+User -> UI : 点击某笔订单查看详情
+UI -> Ctrl : getOrderTimeline(orderId, userId, buildingId)
+
+Ctrl -> Order : loadDetailAndStatusLogs(orderId, userId, buildingId)
+activate Order
+Order --> Ctrl : 返回校验结果、订单详情与状态变更时间轴
+deactivate Order
+
+alt 跨楼或非本人订单（越权访问）
+  Ctrl --> UI : 拒绝访问并记录越权审计日志
+  UI --> User : 提示无权查看该订单
+else 校验通过
+  Ctrl --> UI : 返回服务端最新状态、资金结果与操作时间轴\n（终结订单标记为只读）
+  UI --> User : 展示状态节点（待接单→已接单→已取餐→已送达→终态）
+end
+
+deactivate Ctrl
+deactivate UI
+
+note over UI, Order
+  一致性约束（FR-17）：
+  客户端倒计时仅作展示，一切状态以服务端为准；
+  「已完成 / 已关闭 / 已撤回」进入历史只读分组，不再展示操作入口。
+end note
+
+@enduml

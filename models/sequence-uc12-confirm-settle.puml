@@ -1,0 +1,68 @@
+@startuml sequence-uc12-confirm-settle
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 150
+
+title 「顺手带」分析级顺序图 — UC-12 确认收货并结算（US-10）
+
+actor "委托学生\n(SH-01)" as User
+boundary "订单详情页\n(OrderDetailPage)" as UI
+control "结算控制\n(OrderSettleController)" as Ctrl
+entity "代取订单\n(DeliveryOrder)" as Order
+boundary "支付托管网关\n(PaymentEscrowGateway)" as Pay
+entity "学生用户\n(StudentUser)" as Student
+
+User -> UI : 在寝室门口核对餐品后点击「确认收货」
+activate UI
+
+UI -> Ctrl : confirmReceipt(orderId, requesterId, idempotencyKey)
+activate Ctrl
+
+Ctrl -> Order : findForConfirm(orderId, requesterId)
+activate Order
+Order --> Ctrl : 返回发布人、代取人、悬赏金额与当前状态
+deactivate Order
+
+alt 状态非「已送达」且未确认
+  Ctrl --> UI : 拒绝确认（餐品未送达，保持冻结）
+  UI --> User : 提示当前状态不可确认收货
+else 已确认完成（重复点击 / 网络重试）
+  Ctrl --> UI : 幂等返回已有结算结果（不重复划账）
+  UI --> User : 展示订单「已完成」
+else 状态为「已送达」且尚未确认
+  Ctrl -> Pay : unfreezeAndSettle(orderId, carrierId, amount, idempotencyKey)
+  activate Pay
+  Pay --> Ctrl : 返回解冻划账结果与外部交易号
+  deactivate Pay
+
+  alt 划账失败或支付网关超时
+    Ctrl -> Ctrl : 订单保持「已送达」并进入重试队列\n（避免资金悬空）
+    Ctrl --> UI : 提示结算暂未完成，请稍后重试
+    UI --> User : 展示重试提示
+  else 解冻划账成功
+    Ctrl -> Student : 解冻悬赏并划入代取方「已到账」可用余额\n（金额 = 发布悬赏，0 抽成，记「解冻」流水）
+    activate Student
+    Student --> Ctrl : 代取方入账完成
+    deactivate Student
+
+    Ctrl -> Order : transitionToCompleted(orderId, requesterId, now)
+    activate Order
+    Order --> Ctrl : 状态置「已完成」并写状态变更日志
+    deactivate Order
+
+    Ctrl --> UI : 返回「已完成」与结算成功
+    UI --> User : 展示确认收货成功（双方均可见）
+  end
+end
+
+deactivate Ctrl
+deactivate UI
+
+note over UI, Order
+  备选流（UC-14）：
+  若餐品未送到门口或送错餐，委托学生可在确认前发起申诉，
+  订单转为「申诉中」，悬赏继续保持冻结等待管理员裁定。
+end note
+
+@enduml
