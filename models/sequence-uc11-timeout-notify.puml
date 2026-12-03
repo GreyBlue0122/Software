@@ -1,0 +1,66 @@
+@startuml sequence-uc11-timeout-notify
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 150
+
+title 「顺手带」分析级顺序图 — UC-11 超时关闭与 UC-16 状态通知（US-06 / US-08 / US-23）
+
+control "超时扫描控制\n(OrderTimeoutController)" as Ctrl
+entity "代取订单\n(DeliveryOrder)" as Order
+boundary "支付托管网关\n(PaymentEscrowGateway)" as Pay
+entity "学生用户\n(StudentUser)" as Student
+control "通知服务\n(NotificationService)" as Notify
+boundary "微信订阅消息网关\n(WeChatSubscribeGateway)" as WeChat
+
+Ctrl -> Order : 扫描到期的「待接单」订单\n(now ≥ deadline)
+activate Ctrl
+activate Order
+Order --> Ctrl : 返回超时订单列表
+deactivate Order
+
+loop 逐笔处理到期未接订单
+  Ctrl -> Order : closeAsTimeout(orderId, 系统, now)
+  activate Order
+  Order --> Ctrl : 状态置「已关闭」并移出待接列表\n（记录状态变更日志）
+  deactivate Order
+
+  Ctrl -> Pay : refundReward(orderId, amount, idempotencyKey)
+  activate Pay
+  Pay --> Ctrl : 返回原路退款结果
+  deactivate Pay
+
+  alt 退款调用成功
+    Ctrl -> Student : 解冻并原路退回悬赏，记「退回」流水
+    activate Student
+    Student --> Ctrl : 退款入账完成
+    deactivate Student
+  else 退款通道失败或超时
+    Ctrl -> Ctrl : 入重试队列并记入对账差异\n（人工兜底，不阻塞关单）
+  end
+
+  Ctrl -> Notify : notifyTimeoutClosed(requesterId, orderId)
+  activate Notify
+  Notify -> WeChat : 推送“暂无人接单，请下楼自取”\n（时限到后 ≤ 1 分钟）
+  activate WeChat
+  WeChat --> Notify : 返回发送结果
+  deactivate WeChat
+
+  alt 用户未授权 / 订阅次数用尽 / 推送失败
+    Notify -> Notify : 降级写入站内信与小程序红点\n并记录通知失败日志（待重试）
+  else 推送成功
+    Notify -> Notify : 记录「通知记录」（微信通道：成功）
+  end
+  Notify --> Ctrl : 通知处理完成
+  deactivate Notify
+end
+
+deactivate Ctrl
+
+note over Notify, WeChat
+  通知复用说明（UC-16 / US-08 / FR-16）：
+  接单成功（≤ 1 分钟通知「已有人接单」）与送达提醒
+  均复用通知服务与订阅消息/站内信降级策略，不阻塞主流程。
+end note
+
+@enduml
