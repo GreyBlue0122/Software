@@ -1,0 +1,45 @@
+@startuml state-order-lifecycle-us11-15
+skinparam shadowing false
+skinparam linetype ortho
+skinparam defaultFontName "Microsoft YaHei"
+skinparam state {
+  BackgroundColor #FBFCFE
+  BorderColor #566B80
+  FontSize 13
+}
+
+title 「顺手带」订单状态迁移图 — 接单履约与申诉（SRS v1.0 表 3-2）
+
+state "待接单" as Pending
+state "已接单" as Accepted
+state "已取餐" as PickedUp
+state "已送达" as Delivered
+state "申诉中" as Appealing
+state "已完成" as Completed
+state "已关闭" as Closed
+state "已撤回" as Withdrawn
+
+[*] --> Pending : 发布成功\n/ 悬赏冻结
+
+Pending --> Accepted : 本楼代取方接单成功\n[未过时限且非发布人]
+Pending --> Closed : 接单时限到期\n/ 系统关闭并退回悬赏
+Pending --> Withdrawn : 发布人撤回\n/ 退回悬赏
+
+Accepted --> PickedUp : 接单人标记「已取餐」\n/ 记录操作人与时间戳
+Accepted --> Pending : 接单人放弃\n[尚未取餐且未过时限]
+PickedUp --> Delivered : 接单人标记「已送达」\n/ 记录操作人与时间戳及送达照片
+
+Delivered --> Completed : 发布人确认收货\n/ 解冻结算给代取方
+Delivered --> Appealing : 发布人提交申诉\n[尚未确认] / 悬赏保持冻结
+Appealing --> Completed : 管理员裁定并结案\n/ 向代取方结算或退还发布人
+
+Completed --> [*]
+Closed --> [*]
+Withdrawn --> [*]
+
+note right of Appealing
+  申诉期间暂停结算，
+  双方可查看申诉状态。
+end note
+
+@enduml
