@@ -1,0 +1,35 @@
+@startuml state-appeal-fund
+skinparam shadowing false
+skinparam defaultFontName "Microsoft YaHei"
+skinparam state {
+  BackgroundColor #FFFFFF
+  BorderColor #333333
+}
+
+title 「顺手带」状态迁移图 — 申诉中的悬赏资金（US-22，对齐资金托管状态）
+
+[*] --> 冻结待裁定 : 委托方提交申诉\n[订单=已送达且未确认]
+
+state 冻结待裁定
+冻结待裁定 : entry / 标记待裁定，不计入代取方已到账合计
+冻结待裁定 : do / 查看接单、取餐、送达时间、送达照片、申诉原因与双方陈述
+
+state 已原路退回
+已原路退回 : entry / 冻结金额原路退回委托方
+已原路退回 : 代取方按惩罚机制处理
+
+state 已解冻结算
+已解冻结算 : entry / 全额划入代取方账户（平台 0 抽成）
+已解冻结算 : 订单转为「已完成」
+
+冻结待裁定 --> 已原路退回 : 管理员裁定退需求方
+冻结待裁定 --> 已解冻结算 : 管理员裁定付代取方
+
+已原路退回 --> [*]
+已解冻结算 --> [*]
+
+legend bottom
+  两条出口都是终态，不允许再次裁定。双方均可查看裁定结果。
+endlegend
+
+@enduml

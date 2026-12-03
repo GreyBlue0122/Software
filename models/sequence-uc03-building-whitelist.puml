@@ -1,0 +1,98 @@
+@startuml sequence-uc03-building-whitelist
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 180
+skinparam defaultFontName "Microsoft YaHei"
+
+title 「顺手带」分析级顺序图 — UC-03 维护楼栋白名单（US-21）
+
+actor "平台管理员\n(SH-03)" as Admin
+actor "委托学生\n(SH-01)" as User
+boundary "楼栋管理页\n(BuildingAdminPage)" as AdminUI
+boundary "学生端页面\n(StudentPage)" as StudentUI
+control "楼栋白名单控制\n(BuildingWhitelistController)" as Ctrl
+entity "宿舍楼栋\n(Building)" as Bldg
+entity "代取订单\n(DeliveryOrder)" as Order
+
+== 新增允许开展代取的楼栋 ==
+
+Admin -> AdminUI : 新增楼栋「朋园7号楼」
+activate AdminUI
+AdminUI -> Ctrl : addAllowedBuilding("朋园7号楼")
+activate Ctrl
+Ctrl -> Bldg : 写入允许名单并置为启用
+activate Bldg
+Bldg --> Ctrl : 楼栋已启用
+deactivate Bldg
+Ctrl --> AdminUI : 返回该楼可开展代取
+AdminUI --> Admin : 白名单已更新
+deactivate Ctrl
+deactivate AdminUI
+
+== 不在允许名单的楼栋拒绝绑定 ==
+
+User -> StudentUI : 绑定「校外商业街」
+activate StudentUI
+StudentUI -> Ctrl : bindBuilding(userId, "校外商业街")
+activate Ctrl
+Ctrl -> Bldg : 校验是否在允许名单且处于启用
+activate Bldg
+Bldg --> Ctrl : 不在允许名单
+deactivate Bldg
+Ctrl --> StudentUI : 拒绝绑定（当前楼栋未开放代取）
+StudentUI --> User : 提示暂不支持该楼栋
+deactivate Ctrl
+deactivate StudentUI
+
+== 停用后禁止新发布与新接单 ==
+
+Admin -> AdminUI : 停用某楼
+activate AdminUI
+AdminUI -> Ctrl : disableBuilding(buildingId)
+activate Ctrl
+Ctrl -> Bldg : 将楼栋标为已停用
+activate Bldg
+Bldg --> Ctrl : 已停用
+deactivate Bldg
+Ctrl -> Order : 进行中订单保持可履约
+activate Order
+Order --> Ctrl : 不因停用而关闭，仍可取餐、送达并结算
+deactivate Order
+
+Ctrl --> AdminUI : 停用完成
+AdminUI --> Admin : 该楼不再接受新单
+deactivate Ctrl
+deactivate AdminUI
+
+||40||
+
+User -> StudentUI : 新发布代取
+activate StudentUI
+StudentUI -> Ctrl : publishOrder(userId)
+activate Ctrl
+Ctrl -> Bldg : 查询楼栋是否启用
+activate Bldg
+Bldg --> Ctrl : 已停用
+deactivate Bldg
+Ctrl --> StudentUI : 拒绝新发布
+StudentUI --> User : 不能新发布
+deactivate Ctrl
+deactivate StudentUI
+
+||25||
+
+User -> StudentUI : 新接单
+activate StudentUI
+StudentUI -> Ctrl : acceptOrder(userId, orderId)
+activate Ctrl
+Ctrl -> Bldg : 查询楼栋是否启用
+activate Bldg
+Bldg --> Ctrl : 已停用
+deactivate Bldg
+Ctrl --> StudentUI : 拒绝新接单
+StudentUI --> User : 不能新接单
+deactivate Ctrl
+deactivate StudentUI
+
+@enduml

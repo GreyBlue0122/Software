@@ -1,0 +1,73 @@
+@startuml sequence-uc15-resolve-appeal
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 180
+skinparam defaultFontName "Microsoft YaHei"
+
+title 「顺手带」分析级顺序图 — UC-15 裁定申诉（US-22）
+
+actor "平台管理员\n(SH-03)" as Admin
+boundary "申诉裁定页\n(AppealResolvePage)" as UI
+control "申诉裁定控制\n(AppealResolveController)" as Ctrl
+entity "代取订单\n(DeliveryOrder)" as Order
+boundary "支付托管网关\n(PaymentEscrowGateway)" as Pay
+boundary "微信订阅消息\n(WeChatNotify)" as Wx
+
+Admin -> UI : 打开一笔「申诉中」的需求
+activate UI
+UI -> Ctrl : loadAppeal(orderId)
+activate Ctrl
+
+Ctrl -> Order : 读取接单、取餐、送达时间、\n送达照片、申诉原因与双方陈述
+activate Order
+Order --> Ctrl : 申诉中，报酬处于「冻结待裁定」
+deactivate Order
+
+Ctrl --> UI : 展示状态记录
+UI --> Admin : 供管理员裁定
+
+alt 裁定委托学生有理
+  Admin -> UI : 裁定委托学生有理
+  UI -> Ctrl : ruleForRequester(orderId)
+
+  Ctrl -> Pay : unfreezeAndRefund(orderId)
+  activate Pay
+  Pay --> Ctrl : 冻结金额已原路退回委托学生
+  deactivate Pay
+
+  Ctrl -> Order : 记录裁定结果\n代取学生按惩罚机制处理
+  activate Order
+  Order --> Ctrl : 资金转为「已原路退回」\n不允许再次裁定
+  deactivate Order
+else 裁定报酬付给代取学生
+  Admin -> UI : 裁定报酬付给代取学生
+  UI -> Ctrl : ruleForCourier(orderId)
+
+  Ctrl -> Pay : unfreezeAndSettle(orderId)
+  activate Pay
+  Pay --> Ctrl : 冻结金额已划入代取学生账户
+  deactivate Pay
+
+  Ctrl -> Order : 记录裁定结果\n订单转为「已完成」
+  activate Order
+  Order --> Ctrl : 资金转为「已解冻结算」\n不允许再次裁定
+  deactivate Order
+end
+
+Ctrl -> Wx : 通知委托学生与代取学生裁定结果
+activate Wx
+Wx --> Ctrl : 订阅消息已发送
+deactivate Wx
+
+Ctrl --> UI : 返回裁定完成
+UI --> Admin : 展示裁定结果
+deactivate Ctrl
+deactivate UI
+
+note over Pay, Wx
+  退回与划入二选一。裁定后不允许再次裁定，
+  双方通过微信订阅消息查看结果（UC-15）。
+end note
+
+@enduml
