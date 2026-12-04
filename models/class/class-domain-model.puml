@@ -1,94 +1,131 @@
 @startuml class-domain-model
 ' =========================================================
-' 布局原则：按下表顺序声明类，配合 top to bottom + polyline，
-' 使楼栋 / 学生用户 / 提现申请 同一行，代取订单居中，四类记录在下一行；
-' 关联只保留 8 条必要关系，且不重复建模（绑定楼栋、所属楼栋用关联表达）。
+' 数据库风格领域类图：实体列出 «PK» / «FK»，外键同时以联系（连线）表达；
+' 布局 3×3：楼栋 → 学生用户 → 提现申请 / 通知记录 ← 代取订单 → 资金流水 /
+' 状态变更记录、申诉单 ← 平台管理员。
 ' =========================================================
 skinparam shadowing false
 skinparam linetype polyline
 skinparam defaultFontName "Microsoft YaHei"
 skinparam classAttributeIconSize 0
-skinparam nodesep 55
-skinparam ranksep 60
+skinparam nodesep 95
+skinparam ranksep 85
 skinparam class {
   BackgroundColor #FBFCFE
   BorderColor #566B80
-  FontSize 13
-}
-skinparam package {
-  BorderColor #566B80
-  FontSize 14
+  FontSize 12
 }
 
 title 「顺手带」领域类图 — 核心数据实体与关联（对齐 SRS v1.0 表 7-1）
 
 class "楼栋" as Building {
-  - 楼栋 ID
+  - 楼栋 ID «PK»
   - 名称
   - 状态（启用 / 停用）
 }
 
 class "学生用户" as Student {
-  - 用户 ID
+  - 用户 ID «PK»
+  - 楼栋 ID «FK»
   - 姓名
   - 校园账号
+  - 手机号
   - 认证状态
-  - 角色
+  - 角色（学生）
   - 可用余额
 }
 
+class "平台管理员" as Admin {
+  - 管理员 ID «PK»
+  - 姓名
+  - 工号
+  - 状态（启用 / 停用）
+}
+
+class "代取订单" as Order {
+  - 订单 ID «PK»
+  - 发布人 ID «FK»
+  - 接单人 ID «FK»（可空）
+  - 楼栋 ID «FK»
+  - 取餐点 / 取餐凭证
+  - 寝室号 / 目标楼层
+  - 悬赏金额
+  - 接单时限
+  - 发布时间
+  - 截止时间
+  - 状态
+}
+
 class "提现申请" as Withdraw {
-  - 提现 ID
+  - 提现 ID «PK»
+  - 用户 ID «FK»
   - 金额
   - 收款方式
   - 状态（处理中 / 已到账 / 失败）
   - 外部单号
 }
 
-class "代取订单" as Order {
-  - 订单 ID
-  - 取餐点 / 取餐凭证
-  - 寝室号 / 目标楼层
-  - 悬赏金额
-  - 接单时限 / 截止时间
-  - 状态
-}
-
 class "状态变更记录" as StatusLog {
+  - 记录 ID «PK»
+  - 订单 ID «FK»
   - 前状态 / 后状态
-  - 操作人
+  - 操作人类型（学生 / 管理员 / 系统）
+  - 操作人 ID
   - 时间戳
+  - 备注 / 送达照片
 }
 
 class "资金流水" as FundFlow {
-  - 流水 ID
-  - 类型（冻结 / 解冻 / 退回 / 充值 / 提现）
-  - 金额 / 外部交易号
+  - 流水 ID «PK»
+  - 归属用户 ID «FK»
+  - 订单 ID «FK»（可空）
+  - 提现 ID «FK»（可空）
+  - 类型（冻结 / 解冻 / 退回 / 充值 / 提现 / 调账 / 冲正）
+  - 金额
+  - 外部交易号
+  - 状态（成功 / 失败 / 冻结待裁定）
+  - 时间戳
+  - 备注 / 原因
 }
 
 class "申诉单" as Appeal {
-  - 申诉 ID
+  - 申诉 ID «PK»
+  - 订单 ID «FK»
+  - 裁定人 ID «FK»（可空）
   - 原因 / 说明 / 附件
-  - 裁定结果 / 裁定人 / 裁定时间
+  - 状态（处理中 / 待补充材料 / 已裁定）
+  - 裁定结果 / 裁定时间 / 裁定理由
 }
 
 class "通知记录" as NotifyLog {
-  - 通知 ID
+  - 通知 ID «PK»
+  - 接收人 ID «FK»
+  - 订单 ID «FK»
   - 类型 / 渠道
+  - 内容
   - 发送结果
 }
 
 ' =========================================================
-' 关联关系（8 条：横向 2 条 + 纵向 6 条，不交叉）
+' 联系（13 条，均为外键语义）
+' 行 1：楼栋 → 学生用户 → 提现申请
+' 行 2：通知记录 ← 代取订单 → 资金流水
+' 行 3：状态变更记录、申诉单 ← 平台管理员
 ' =========================================================
-Building "1" -right- "0..*" Student : 归属于
-Student "1" -right- "0..*" Withdraw : 提现
-
-Building "1" -- "0..*" Order : 所属楼栋
-Student "1" -- "0..*" Order : 发布 / 接单
-Order "1" *-- "0..*" StatusLog : 状态留痕
-Order "1" *-- "0..*" FundFlow : 资金记账
-Order "1" *-- "0..1" Appeal : 申诉
-Order "1" *-- "0..*" NotifyLog : 状态通知
+Building "1" -right- "0..*" Student : 绑定楼栋
+Student "1" -right- "0..*" Withdraw : 申请
+' 说明：代取订单的「楼栋 ID」由发布人楼栋唯一决定（FR-04 自动带出且不可改），
+' 因此只保留「发布」联系，楼栋字段不再重复连线，避免同一事实双重建模。
+Student "1" -down- "0..*" Order : 发布
+Student "0..1" -down- "0..*" Order : 接单
+Student "1" -down- "0..*" NotifyLog : 接收
+Student "1" -down- "0..*" FundFlow : 归属
+Order "1" -left- "0..*" NotifyLog : 通知来源
+Order "1" -right- "0..*" FundFlow : 关联订单
+Order "1" -down- "0..*" StatusLog : 状态留痕
+Order "1" -down- "0..1" Appeal : 申诉
+Withdraw "0..1" -down- "0..*" FundFlow : 提现关联
+FundFlow "1" -down- "0..*" Admin : 人工调账
+Admin "1" -left- "0..*" Appeal : 裁定
 
 @enduml
