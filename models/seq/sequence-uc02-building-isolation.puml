@@ -1,0 +1,65 @@
+@startuml sequence-uc02-building-isolation
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 150
+
+title 「顺手带」分析级顺序图 — UC-02 楼栋隔离与字段分级（US-20 / US-24）
+
+actor "代取学生\n(SH-02)" as Carrier
+boundary "本楼待接页面 / 订单详情页\n(BuildingScopedPage)" as UI
+control "权限与字段裁剪服务\n(OrderScopeService)" as Ctrl
+entity "学生用户\n(StudentUser)" as Student
+entity "代取订单\n(DeliveryOrder)" as Order
+control "审计日志\n(AuditLogger)" as Audit
+
+Carrier -> UI : 请求本楼待接列表 / 某笔订单详情
+activate UI
+
+UI -> Ctrl : queryScopedOrders(requesterId, targetBuildingId, orderId)
+activate Ctrl
+
+Ctrl -> Student : loadProfile(requesterId)
+activate Student
+Student --> Ctrl : 返回认证状态、绑定楼栋与角色
+deactivate Student
+
+alt 未认证或未绑定楼栋
+  Ctrl --> UI : 拒绝访问
+  UI --> Carrier : 提示先完成认证与楼栋绑定
+else 跨楼请求（目标楼栋 ≠ 绑定楼栋）
+  Ctrl -> Audit : logUnauthorizedAccess(requesterId, targetBuildingId, now)
+  activate Audit
+  Audit --> Ctrl : 越权审计记录已写入
+  deactivate Audit
+
+  Ctrl --> UI : 拒绝访问（不返回任何订单数据）
+  UI --> Carrier : 提示无权查看该楼需求
+else 同楼请求
+  Ctrl -> Order : loadScopedFields(buildingId, orderId, requesterId)
+  activate Order
+  Order --> Ctrl : 返回订单数据（含接单人标识与敏感字段原文）
+  deactivate Order
+
+  alt 请求方是该单接单人
+    Ctrl -> Ctrl : 保留取餐点、取餐凭证与完整寝室号
+    Ctrl --> UI : 返回完整履约字段
+    UI --> Carrier : 展示取餐点、凭证与完整寝室号
+  else 非接单人（同楼其他学生 / 发布人）
+    Ctrl -> Ctrl : 按最小必要脱敏\n仅保留报酬、目标楼层与剩余时间
+    Ctrl --> UI : 返回脱敏后的列表与详情
+    UI --> Carrier : 不含取餐凭证与完整寝室号
+  end
+end
+
+deactivate Ctrl
+deactivate UI
+
+note over Ctrl, Order
+  权限基线（FR-02 / NFR-04 / NFR-05）：
+  所有读写接口按「楼栋 + 角色」双维度鉴权，跨楼请求 100% 拒绝并留下审计记录；
+  取餐凭证与完整寝室号在接单前一律隐藏，接单后仅该单接单人可见（US-24）；
+  楼栋隔离是「顺路代取」成立的前提（BR-01），也保证外楼学生无法借代取进楼。
+end note
+
+@enduml

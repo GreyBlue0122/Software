@@ -1,0 +1,76 @@
+@startuml sequence-uc08-deliver
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 150
+
+title 「顺手带」分析级顺序图 — UC-08 标记已送达（US-16）
+
+actor "代取学生\n(SH-02)" as Carrier
+boundary "任务详情页\n(TaskDetailPage)" as UI
+control "履约打点控制\n(DeliveryPointController)" as Ctrl
+entity "代取订单\n(DeliveryOrder)" as Order
+control "通知服务\n(NotificationService)" as Notify
+boundary "微信订阅消息网关\n(WeChatSubscribeGateway)" as WeChat
+actor "委托学生\n(SH-01)" as Requester
+
+Carrier -> UI : 把餐放到寝室门口并拍照后点击「已送达」
+activate UI
+
+UI -> Ctrl : markDelivered(orderId, carrierId, photo, idempotencyKey)
+activate Ctrl
+
+Ctrl -> Order : findForDeliver(orderId, carrierId)
+activate Order
+Order --> Ctrl : 返回接单人、当前状态与悬赏金额
+deactivate Order
+
+alt 非接单人调用
+  Ctrl --> UI : 拒绝（仅接单人可打点）
+  UI --> Carrier : 提示无权操作该订单
+else 当前状态不是「已取餐」
+  Ctrl --> UI : 拒绝并返回当前状态
+  UI --> Carrier : 提示打点顺序不可跨状态
+else 未上传送达照片
+  Ctrl --> UI : 拒绝（送达须留证）
+  UI --> Carrier : 要求补拍门口照片后重新提交
+else 首次送达打点
+  Ctrl -> Order : transitionToDelivered(orderId, carrierId,\nphotoUrl, 操作人, 时间戳)
+  activate Order
+  Order --> Ctrl : 状态置「已送达」，记录操作人、时间戳与送达照片\n（写状态变更日志）
+  deactivate Order
+
+  Ctrl -> Notify : notifyDelivered(requesterId, orderId)
+  activate Notify
+  Notify -> WeChat : 推送「外卖已放门口，请及时取餐」
+  activate WeChat
+  WeChat --> Requester : 门口取餐通知（送达后 ≤ 1 分钟）
+  WeChat --> Notify : 返回发送结果
+  deactivate WeChat
+
+  alt 未授权订阅 / 次数用尽 / 推送失败
+    Notify -> Notify : 降级写入站内信与小程序红点\n并记录通知失败日志（待重试）
+  else 推送成功
+    Notify -> Notify : 写入「通知记录」（微信通道：成功）
+  end
+  Notify --> Ctrl : 通知处理完成
+  deactivate Notify
+
+  Ctrl --> UI : 返回「已送达」，悬赏保持冻结
+  UI --> Carrier : 展示送达成功，等待委托学生确认
+else 重复打点（网络重试）
+  Ctrl --> UI : 幂等返回已有送达结果\n（不新增状态变更记录）
+  UI --> Carrier : 展示当前「已送达」状态
+end
+
+deactivate Ctrl
+deactivate UI
+
+note over UI, Order
+  状态与资金约束（FR-08 / 表 3-2 / 表 3-3）：
+  送达是「已取餐」之后的唯一正向迁移，打点必须留证人（操作人 + 时间戳 + 照片）；
+  送达不产生任何资金动作，悬赏保持冻结，进入委托方确认 / 申诉窗口，
+  未确认前不得结算，确认后的到账见 UC-12（US-18）。
+end note
+
+@enduml

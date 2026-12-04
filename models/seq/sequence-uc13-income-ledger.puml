@@ -1,0 +1,67 @@
+@startuml sequence-uc13-income-ledger
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 150
+
+title 「顺手带」分析级顺序图 — UC-13 查看收入台账（US-18 / US-19）
+
+actor "代取学生\n(SH-02)" as Carrier
+boundary "收入页\n(IncomePage)" as UI
+control "收入台账控制\n(IncomeLedgerController)" as Ctrl
+entity "学生用户\n(StudentUser)" as Student
+entity "资金流水\n(FundFlow)" as Flow
+entity "代取订单\n(DeliveryOrder)" as Order
+
+Carrier -> UI : 打开收入页
+activate UI
+
+UI -> Ctrl : loadLedger(carrierId, range, statusFilter)
+activate Ctrl
+
+Ctrl -> Student : verifyCertified(carrierId)
+activate Student
+Student --> Ctrl : 返回认证状态与可用余额
+deactivate Student
+
+alt 未认证
+  Ctrl --> UI : 拒绝访问
+  UI --> Carrier : 提示先完成认证
+else 已认证
+  Ctrl -> Flow : sumBySettlementType(carrierId, range)\n（已到账 / 冻结中 / 冻结待裁定）
+  activate Flow
+  Flow --> Ctrl : 返回三类金额与「解冻 / 退回」流水明细
+  deactivate Flow
+
+  Ctrl -> Order : findInProgressOrders(carrierId)
+  activate Order
+  Order --> Ctrl : 返回履约中订单（已接单 / 已取餐）
+  deactivate Order
+
+  alt 无任何记录
+    Ctrl --> UI : 返回空态
+    UI --> Carrier : 展示空态引导（先去接一单）
+  else 有记录
+    Ctrl -> Ctrl : 汇总已到账合计，冻结中与冻结待裁定不计入合计
+
+    Ctrl --> UI : 返回三类分组 + 履约中订单 + 已到账合计
+    UI --> Carrier : 展示已到账（金额 + 时间）、冻结中、冻结待裁定
+
+    Carrier -> UI : 按时间范围与订单状态筛选
+    UI -> Ctrl : filterLedger(carrierId, range, status)
+    Ctrl --> UI : 返回筛选后的台账（含分页）
+    UI --> Carrier : 刷新台账列表
+  end
+end
+
+deactivate Ctrl
+deactivate UI
+
+note over Ctrl, Order
+  台账口径（FR-13 / 表 3-3）：
+  已到账 = 委托方确认收货（US-18）或管理员裁定付代取方后解冻的金额，金额 = 发布悬赏，0 抽成；
+  冻结中 = 已送达且尚未确认的悬赏；冻结待裁定 = 「申诉中」的悬赏；
+  仍在履约中（未送达）的订单单独显示，不计入任何金额分类，避免虚增收入。
+end note
+
+@enduml

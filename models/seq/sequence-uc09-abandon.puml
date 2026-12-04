@@ -1,0 +1,60 @@
+@startuml sequence-uc09-abandon
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 150
+
+title 「顺手带」分析级顺序图 — UC-09 放弃已接需求（US-17）
+
+actor "代取学生\n(SH-02)" as Carrier
+boundary "任务详情页\n(TaskDetailPage)" as UI
+control "订单服务\n(OrderService)" as Ctrl
+entity "代取订单\n(DeliveryOrder)" as Order
+
+Carrier -> UI : 在任务详情点击「放弃」
+activate UI
+
+UI -> Ctrl : abandonOrder(orderId, carrierId, idempotencyKey)
+activate Ctrl
+
+Ctrl -> Order : findForAbandon(orderId, carrierId)
+activate Order
+Order --> Ctrl : 返回接单人、当前状态与接单截止时间
+deactivate Order
+
+alt 非接单人调用
+  Ctrl --> UI : 拒绝（仅接单人可放弃）
+  UI --> Carrier : 提示无权操作该订单
+else 已标记「已取餐」
+  Ctrl --> UI : 拒绝放弃（以「已取餐」为不可逆分界，BR-09）
+  UI --> Carrier : 提示只能继续送达或等待申诉结果
+else 接单时限已到
+  Ctrl -> Order : closeAsTimeout(orderId, 系统, now)
+  activate Order
+  Order --> Ctrl : 状态置「已关闭」并移出列表\n（交 UC-11 触发悬赏原路退回）
+  deactivate Order
+  Ctrl --> UI : 返回「已关闭」
+  UI --> Carrier : 提示已过时限，订单已关闭
+else 未取餐且时限未到
+  Ctrl -> Order : releaseAssignment(orderId, carrierId, now)
+  activate Order
+  Order --> Ctrl : 清空接单人，状态回到「待接单」\n剩余时限继续倒计时并写状态变更日志
+  deactivate Order
+
+  Ctrl -> Ctrl : 立即收回该单的取餐凭证与完整寝室号查看权限
+
+  Ctrl --> UI : 返回放弃成功（需求已回池）
+  UI --> Carrier : 返回本楼待接列表，不再显示该单
+end
+
+deactivate Ctrl
+deactivate UI
+
+note over UI, Order
+  资金与可见性约束（FR-09 / 表 3-3 / BR-09）：
+  放弃不产生资金动作，冻结悬赏随订单保留，不退回、不结算；
+  回池后订单对其他同楼学生重新可见，由本楼待接列表实时刷新（NFR-01），不发额外推送；
+  已过接单时限的放弃不回到待接列表，统一由超时关闭（UC-11）处置。
+end note
+
+@enduml
