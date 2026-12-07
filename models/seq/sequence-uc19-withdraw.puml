@@ -1,0 +1,68 @@
+@startuml sequence-uc19-withdraw
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 150
+
+title 「顺手带」分析级顺序图 — UC-19 收益提现（FR-19；兑现 US-18 / US-19）
+
+actor "代取学生\n(SH-02)" as User
+boundary "我的钱包页\n(WalletPage)" as UI
+control "提现控制\n(WithdrawController)" as Ctrl
+entity "提现申请\n(WithdrawApplication)" as Withdraw
+entity "学生用户\n(StudentUser)" as Student
+entity "资金流水\n(FundFlow)" as Flow
+boundary "支付渠道\n(PayoutGateway)" as Pay
+
+User -> UI : 选择「提现」，填写提现金额与收款方式
+activate UI
+UI -> Ctrl : requestWithdraw(userId, amount, payee, idempotencyKey)
+activate Ctrl
+
+Ctrl -> Student : 查询可用余额（冻结中与冻结待裁定不计入）
+Ctrl -> Withdraw : 查询是否存在「处理中」的提现申请
+
+alt 余额不足 / 低于最低提现额 / 已有处理中申请
+  Ctrl --> UI : 拒绝并提示具体原因
+  UI --> User : 提示当前不可提现
+else 校验通过
+  Ctrl -> Withdraw : 创建提现申请（状态「处理中」）
+  activate Withdraw
+  Withdraw --> Ctrl : 返回提现单号
+  deactivate Withdraw
+
+  Ctrl -> Student : 可用余额扣减（冻结金额不动）
+  Ctrl -> Flow : 记「提现」流水（金额 / 提现单号）
+  Ctrl -> Pay : submitPayout(提现单号, 金额, 收款方式, idempotencyKey)
+  activate Pay
+  Pay --> Ctrl : 受理，返回外部单号
+  deactivate Pay
+
+  Ctrl --> UI : 返回「处理中」
+  UI --> User : 展示提现处理中，可用余额已扣减
+
+  Pay --> Ctrl : 打款结果回调（外部单号 / 结果）
+
+  alt 打款成功
+    Ctrl -> Withdraw : 回填外部单号，状态置「已到账」
+    Ctrl -> Flow : 流水状态更新为成功
+    Ctrl --> User : 通知提现到账
+  else 打款失败
+    Ctrl -> Withdraw : 状态置「失败」
+    Ctrl -> Student : 金额冲正回可用余额
+    Ctrl -> Flow : 记「冲正」流水（打款失败冲正）
+    Ctrl --> User : 通知提现失败，金额已退回可用余额
+  else 重复回调
+    Ctrl -> Ctrl : 按外部单号幂等，不重复扣款、不重复打款
+  end
+
+  User -> UI : 查看提现记录
+  UI -> Ctrl : listWithdrawals(userId)
+  Ctrl -> Withdraw : 按状态与时间查询
+  Ctrl --> UI : 返回提现记录（与收入台账、流水一致）
+  UI --> User : 展示提现记录
+end
+deactivate Ctrl
+deactivate UI
+
+@enduml

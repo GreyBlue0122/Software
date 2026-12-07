@@ -1,0 +1,72 @@
+@startuml sequence-uc18-recharge
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 150
+
+title 「顺手带」分析级顺序图 — UC-18 余额充值（FR-18；支撑 US-02 前置）
+
+actor "委托学生 / 代取学生\n(SH-01 / SH-02)" as User
+boundary "我的钱包页\n(WalletPage)" as UI
+control "充值控制\n(RechargeController)" as Ctrl
+boundary "支付渠道\n(PaymentGateway)" as Pay
+entity "学生用户\n(StudentUser)" as Student
+entity "资金流水\n(FundFlow)" as Flow
+actor "平台管理员\n(SH-03)" as Admin
+
+User -> UI : 打开「我的钱包」
+activate UI
+UI -> Ctrl : loadWallet(userId)
+activate Ctrl
+Ctrl -> Student : 查询可用余额、冻结中、冻结待裁定、累计到账
+Student --> Ctrl : 返回四类金额
+Ctrl --> UI : 返回钱包概览
+UI --> User : 展示余额与近期资金流水
+deactivate Ctrl
+deactivate UI
+
+User -> UI : 选择充值金额并确认支付
+activate UI
+UI -> Ctrl : recharge(userId, amount, idempotencyKey)
+activate Ctrl
+
+alt 金额非法（非正数 / 超过单笔上限）
+  Ctrl --> UI : 拒绝并指出具体字段
+  UI --> User : 提示金额非法
+else 金额合法
+  Ctrl -> Pay : createPayment(userId, amount, idempotencyKey)
+  activate Pay
+  Pay --> Ctrl : 返回支付单号与收银台参数
+  deactivate Pay
+  UI --> User : 唤起支付渠道收银台
+  User -> Pay : 完成支付
+  Pay --> Ctrl : 支付结果回调（外部交易号 / 金额）
+
+  alt 支付超时或失败
+    Ctrl -> Ctrl : 不入账、不生成流水，记录失败原因
+    Ctrl --> UI : 返回充值失败
+    UI --> User : 提示重试，余额不变
+  else 同一外部交易号重复回调
+    Ctrl --> UI : 幂等返回已入账结果（不重复入账）
+    UI --> User : 展示最新可用余额
+  else 首次成功回调
+    Ctrl -> Student : 可用余额等额增加
+    activate Student
+    Student --> Ctrl : 余额更新完成
+    deactivate Student
+    Ctrl -> Flow : 新增「充值」流水（金额 / 外部交易号 / 成功）
+    Ctrl --> UI : 返回充值成功与最新余额
+    UI --> User : 展示充值成功
+  end
+end
+deactivate Ctrl
+deactivate UI
+
+opt 管理员人工调账（补偿 / 退款）
+  Admin -> Ctrl : adjustBalance(userId, amount, reason, operatorId)
+  Ctrl -> Student : 调整可用余额
+  Ctrl -> Flow : 记「调账」流水（金额 / 原因 / 调账管理员）
+  Ctrl --> Admin : 返回调账结果与流水号
+end
+
+@enduml
