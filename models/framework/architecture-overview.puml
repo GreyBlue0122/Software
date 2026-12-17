@@ -1,0 +1,90 @@
+@startuml architecture-overview
+' =========================================================
+' 系统架构图：微信小程序客户端 → Rust Axum 单体服务 → MySQL 8.0 / 外部系统
+' 依据：SRS v1.3（§2.4/2.5、FR-01~19、NFR）、接口文档初稿（第 2/11/12 章）
+' =========================================================
+skinparam shadowing false
+skinparam linetype polyline
+skinparam defaultFontName "Microsoft YaHei"
+skinparam nodesep 40
+skinparam ranksep 45
+skinparam rectangle {
+  BackgroundColor #FBFCFE
+  BorderColor #566B80
+  FontSize 12
+  RoundCorner 6
+}
+skinparam database {
+  BackgroundColor #EAF2FB
+  BorderColor #4A6B8A
+}
+skinparam arrow {
+  Color #566B80
+  FontSize 11
+}
+
+top to bottom direction
+title 「顺手带」系统架构图 — 微信小程序 + Rust Axum 单体服务 + MySQL 8.0
+
+rectangle "学生端\n（微信小程序）" as Student #EAF2FB
+rectangle "管理端\n（独立登录入口）" as Admin #EAF2FB
+Student -[hidden]right- Admin
+
+rectangle "「顺手带」后端单体服务（Rust Axum）" as Backend #F3F6FA {
+  rectangle "接口层（Axum Router）\n/api/v1 · /api/v1/admin · /api/v1/callbacks\nJWT 双角色鉴权 · 楼栋级可见性隔离 · Idempotency-Key 幂等 · 统一响应/错误码" as Api #FFFFFF
+
+  rectangle "申诉与仲裁\nFR-14 / FR-15\n申诉 · 补充材料 · 终局裁定" as M4
+  rectangle "订单与履约\nFR-04 ~ FR-12 / FR-17\n发布 · 接单 · 取餐 · 送达 · 结算" as M2
+  rectangle "管理治理\nFR-03 / FR-15 / FR-18\n楼栋维护 · 订单/流水查询 · 人工审核" as M6
+
+  rectangle "认证与楼栋绑定\nFR-01 / FR-02 / FR-03\n登录 · 学籍楼栋 · 白名单" as M1
+  rectangle "资金与钱包\nFR-13 / FR-18 / FR-19\n冻结 · 充值 · 提现 · 调账 · 台账" as M3
+  rectangle "通知与消息\nFR-16\n订阅消息 · 站内信降级 · 已读" as M5
+
+  rectangle "公共支撑\n事务与幂等 · 越权/操作审计 · 图片上传 · 渠道适配" as Common #FFFFFF
+  rectangle "后台任务\n超时关闭扫描 · 退款补偿重试 · 通知推送 Worker" as Jobs #FFFFFF
+
+  Api -[hidden]down- M4
+  Api -[hidden]down- M2
+  Api -[hidden]down- M6
+  M4 -[hidden]right- M2
+  M2 -[hidden]right- M6
+  M4 -[hidden]down- M1
+  M2 -[hidden]down- M3
+  M6 -[hidden]down- M5
+  M1 -[hidden]right- M3
+  M3 -[hidden]right- M5
+  M1 -[hidden]down- Common
+  M3 -[hidden]down- Common
+  M5 -[hidden]down- Jobs
+  Common -[hidden]right- Jobs
+}
+
+rectangle "校园身份认证渠道\nMVP 人工审核（预留对接）" as Campus #FFF6EA
+database "MySQL 8.0\n9 个核心数据实体" as DB #EAF2FB
+rectangle "图片文件存储\n本机目录（MVP）" as Files #FBFCFE
+rectangle "第三方支付 / 托管渠道\n充值收银台 · 冻结/解冻/退款 · 提现打款" as Pay #FFF6EA
+rectangle "微信订阅消息网关" as WeChat #FFF6EA
+
+Campus -[hidden]right- DB
+DB -[hidden]right- Files
+Files -[hidden]right- WeChat
+WeChat -[hidden]right- Pay
+
+Student --> Api : HTTPS REST / JSON\nBearer JWT
+Admin --> Api : HTTPS REST / JSON\nBearer JWT
+Common ..> Campus : 学籍核验（预留）
+Common --> DB : SQL / 事务
+Common --> Files : 读写附件
+M3 --> Pay : 支付 / 托管请求
+Pay ..> Api : 异步回调\nCB-01/CB-02
+M5 ..> WeChat
+
+legend bottom
+  <b>说明</b>
+  • MVP 实时刷新：待接列表采用短轮询 + 下拉刷新（3 秒可见），不引入 WebSocket / SSE 长连接。
+  • 通知降级：订阅消息未授权、次数用尽或网关异常时，降级写入「通知记录」（站内信 + 红点）。
+  • 待对齐：主键类型、金额存储精度、英文表名与枚举码以接口文档第 12 章 6 项确认结果为准。
+endlegend
+
+@enduml
