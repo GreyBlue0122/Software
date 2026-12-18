@@ -1,0 +1,3878 @@
+openapi: 3.0.3
+info:
+  title: 「顺手带」校园外卖楼内代取平台 API
+  version: 0.1.0
+  description: |
+    依据 `doc/接口文档初稿.md`（v0.1）与 `doc/SRS.docx`（v1.3）生成的 OpenAPI 3.0 契约初稿，
+    覆盖 41 个业务/管理接口（API-01 ~ API-41）与 2 个外部支付异步回调（CB-01 / CB-02）。
+
+    ## 全局约定
+    - 传输：HTTPS（本地联调允许 HTTP），UTF-8 JSON；时间使用带 +08:00 偏移的 ISO 8601。
+    - 前缀：学生端与公共接口 `/api/v1`，管理端 `/api/v1/admin`，外部回调 `/api/v1/callbacks`。
+    - 鉴权：除公开接口与回调外均使用 `Authorization: Bearer <JWT>`；学生端与管理端令牌严格隔离。
+    - 幂等：涉及资金或不可逆状态推进的写接口必须携带 `Idempotency-Key` 请求头。
+    - 响应：统一信封 `{ code, message, data, request_id }`，成功时 `code = 0`。
+
+    ## 尚未锁定的口径（对应接口文档第 12 章）
+    - 主键在契约中统一按字符串传输，实际数据库类型（BIGINT / UUID）待定。
+    - 金额统一按人民币元、两位小数的十进制字符串传输，数据库精度（DECIMAL / BIGINT 分）待定。
+    - 英文表名、字段名与枚举码为本契约暂定值，最终以建表脚本与 OpenAPI 评审结果为准。
+    - 3 秒可见采用短轮询 + 下拉刷新；图片 MVP 阶段存本机目录；这些实现细节不影响本契约路径。
+servers:
+  - url: http://localhost:8080
+    description: 本地开发联调环境
+  - url: https://api.shunshoudai.example.edu.cn
+    description: 生产环境占位域名（以实际部署域名为准）
+tags:
+  - name: 认证与楼栋绑定
+    description: FR-01 / FR-03 / UC-01 / UC-03：学生与管理员登录、楼栋绑定及白名单查询
+  - name: 委托发布与订单管理
+    description: FR-04 / FR-10 / FR-12 / FR-17：发布、撤回、确认收货与订单查询
+  - name: 楼内接单与履约
+    description: FR-05 ~ FR-09 / FR-17：本楼待接池、预览、接单、取餐、送达与放弃
+  - name: 钱包与收入台账
+    description: FR-13 / FR-18 / FR-19：钱包概览、资金流水、充值、收入台账与提现
+  - name: 申诉与纠纷处理（学生侧）
+    description: FR-14 / FR-15：提交申诉、查看进展与补充材料
+  - name: 消息通知与公共支撑
+    description: FR-16 / NFR-10：站内通知、已读、图片上传与健康检查
+  - name: 平台管理与运营治理
+    description: FR-03 / FR-15 / FR-18 / MVP 审核：楼栋白名单、申诉裁定、订单/流水查询、人工调账与人工审核
+  - name: 外部支付回调
+    description: CB-01 / CB-02：支付渠道充值结果与提现打款结果异步回调
+
+paths:
+  /health:
+    get:
+      tags: [消息通知与公共支撑]
+      summary: 服务健康检查
+      description: 公开探活接口，不返回任何业务或个人隐私数据；供监控、容器探活与前端联调确认服务及数据库连接状态。
+      operationId: healthCheck
+      x-api-id: API-29
+      security: []
+      responses:
+        '200':
+          description: 服务运行正常
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/HealthResponse'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/db-check:
+    get:
+      tags: [消息通知与公共支撑]
+      summary: 数据库连接诊断检查
+      description: 现有诊断检查路径，供内部联调探活使用（API-29 配套诊断路径），返回数据库连通状态、版本与服务端时间。
+      operationId: dbCheck
+      security: []
+      responses:
+        '200':
+          description: 数据库连接正常
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/DbCheckResponse'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/auth/student/login:
+    post:
+      tags: [认证与楼栋绑定]
+      summary: 学生校园账号登录与学籍楼栋获取
+      description: |
+        学生端登录入口。服务端核验校园账号凭证后创建或读取学生档案，并校验申报/核验出的学籍楼栋是否在白名单中且处于启用状态。
+        MVP 未接入学校统一身份认证前，支持提交姓名、手机号、校园账号及待核验楼栋信息，首次提交后认证状态置为「审核中」。
+      operationId: studentLogin
+      x-api-id: API-01
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StudentLoginRequest'
+      responses:
+        '200':
+          description: 登录成功，返回令牌与学生档案/楼栋核验信息
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/StudentLoginResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/auth/student/bind-building:
+    post:
+      tags: [认证与楼栋绑定]
+      summary: 确认绑定宿舍楼栋
+      description: |
+        核对系统展示的所属楼栋后确认绑定，保存学生与宿舍楼栋归属关系。
+        目标楼栋必须存在于白名单且处于启用状态；已完成绑定且未经管理员核准变更时禁止自行跨楼改绑。
+      operationId: confirmBindBuilding
+      x-api-id: API-02
+      security:
+        - studentAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BindBuildingRequest'
+      responses:
+        '200':
+          description: 绑定成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/BindBuildingResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/students/me:
+    get:
+      tags: [认证与楼栋绑定]
+      summary: 获取当前学生档案与认证绑定状态
+      description: 拉取当前登录学生最新认证状态、已绑定楼栋、楼栋启用状态与可用余额。
+      operationId: getMyStudentProfile
+      x-api-id: API-03
+      security:
+        - studentAuth: []
+      responses:
+        '200':
+          description: 当前学生档案
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/StudentMeResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/admin/auth/login:
+    post:
+      tags: [认证与楼栋绑定]
+      summary: 平台管理员登录
+      description: 平台预制的静态管理员账号使用姓名或工号与密码登录，不提供管理员注册接口；账号停用时拒绝签发令牌。
+      operationId: adminLogin
+      x-api-id: API-04
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminLoginRequest'
+      responses:
+        '200':
+          description: 登录成功，返回管理员专用令牌
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AdminLoginResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/buildings/enabled:
+    get:
+      tags: [认证与楼栋绑定]
+      summary: 获取当前可选的启用楼栋列表
+      description: 查询白名单中所有状态为启用的宿舍楼栋，用于登录绑定页或身份申报页展示；停用楼栋不返回。
+      operationId: listEnabledBuildings
+      x-api-id: API-05
+      security:
+        - {}
+        - studentAuth: []
+      parameters:
+        - name: keyword
+          in: query
+          required: false
+          description: 按楼栋名称关键字过滤
+          schema:
+            type: string
+            maxLength: 50
+      responses:
+        '200':
+          description: 启用态楼栋列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/EnabledBuildingListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/orders:
+    post:
+      tags: [委托发布与订单管理]
+      summary: 发布代取需求并支付冻结悬赏
+      description: |
+        委托学生发布代取需求，服务端强制从当前学生档案读取绑定楼栋，校验必填项与可用余额后冻结悬赏并创建「待接单」订单。
+        必须已认证、已绑定启用态楼栋；支付冻结失败或超时返回 502 且严禁生成无悬赏订单。
+      operationId: createOrder
+      x-api-id: API-06
+      security:
+        - studentAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateOrderRequest'
+      responses:
+        '200':
+          description: 订单创建成功且悬赏已冻结
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/CreateOrderResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/orders/mine:
+    get:
+      tags: [委托发布与订单管理]
+      summary: 查询我的订单列表
+      description: 按当前学生身份查询本人发布或本人接单的订单，支持状态分组/单一状态筛选与分页（每页最多 20 条）。
+      operationId: listMyOrders
+      x-api-id: API-09
+      security:
+        - studentAuth: []
+      parameters:
+        - name: perspective
+          in: query
+          required: false
+          description: 身份视角：published=我发布的（委托视角），accepted=我接单的（代取视角）；未传时按发布视角。
+          schema:
+            type: string
+            enum: [published, accepted]
+            default: published
+        - name: status_group
+          in: query
+          required: false
+          description: 状态分组筛选；与 status 同时传入时以 status 精确筛选为准。
+          schema:
+            $ref: '#/components/schemas/OrderStatusGroup'
+        - name: status
+          in: query
+          required: false
+          description: 单一订单状态精确筛选。
+          schema:
+            $ref: '#/components/schemas/OrderStatus'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 分页订单摘要列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/OrderListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/orders/pool:
+    get:
+      tags: [楼内接单与履约]
+      summary: 查询本楼待接需求列表
+      description: |
+        返回当前学生绑定楼栋内处于「待接单」且未过截止时间的需求，严格脱敏，不返回取餐点、取餐凭证与完整寝室号。
+        列表按服务端时间过滤，已超时但尚未被定时任务关闭的订单不得出现。
+      operationId: listOrderPool
+      x-api-id: API-11
+      security:
+        - studentAuth: []
+      parameters:
+        - name: sort
+          in: query
+          required: false
+          description: 排序方式，默认按剩余时间升序（最紧急优先）。
+          schema:
+            type: string
+            enum: [remaining_time_asc, reward_desc, published_at_desc]
+            default: remaining_time_asc
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 本楼待接订单列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/PoolListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/orders/{order_id}:
+    get:
+      tags: [委托发布与订单管理]
+      summary: 查询订单详情与状态变更时间轴
+      description: |
+        查看单笔订单最新状态、资金结果与完整状态变更时间轴。仅订单所属楼栋的相关参与方（发布人、当前接单人）可查看完整履约字段；
+        同楼非参与方与跨楼请求按脱敏规范裁剪或拒绝并记录审计日志。
+      operationId: getOrderDetail
+      x-api-id: API-10
+      security:
+        - studentAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderIdPath'
+      responses:
+        '200':
+          description: 订单详情与时间轴
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/OrderDetailResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/orders/{order_id}/preview:
+    get:
+      tags: [楼内接单与履约]
+      summary: 查看待接需求脱敏预览
+      description: 接单前查看同楼待接订单摘要；非本楼请求返回 403 并写入越权审计日志，预览结果严禁返回取餐凭证与完整寝室号。
+      operationId: previewOrder
+      x-api-id: API-12
+      security:
+        - studentAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderIdPath'
+      responses:
+        '200':
+          description: 脱敏预览信息
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/OrderPreviewResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/orders/{order_id}/withdraw:
+    post:
+      tags: [委托发布与订单管理]
+      summary: 撤回待接需求
+      description: 仅订单发布人可撤回「待接单」订单，订单置为「已撤回」并触发悬赏原路退回；退款通道失败时进入异步重试队列。
+      operationId: withdrawOrder
+      x-api-id: API-07
+      security:
+        - studentAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WithdrawOrderRequest'
+      responses:
+        '200':
+          description: 撤回成功（退款可能仍在处理中）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/WithdrawOrderResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/orders/{order_id}/confirm-receipt:
+    post:
+      tags: [委托发布与订单管理]
+      summary: 确认收货并解冻结算
+      description: |
+        仅订单发布人可对「已送达」订单确认收货，将悬赏全额解冻划入代取学生可用余额（0 抽成）并置订单为「已完成」。
+        重复确认按幂等返回已有结果；支付通道故障时订单保持「已送达」并进入结算重试队列。
+      operationId: confirmOrderReceipt
+      x-api-id: API-08
+      security:
+        - studentAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: 确认收货成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ConfirmReceiptResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/orders/{order_id}/accept:
+    post:
+      tags: [楼内接单与履约]
+      summary: 确认接单
+      description: |
+        同楼已认证学生在启用楼栋内先到先得接单，服务端原子校验订单为「待接单」且未超过截止时间；发布人不可自接。
+        成功后订单变为「已接单」并解锁完整履约信息，同时在 1 分钟内通知发布人。
+      operationId: acceptOrder
+      x-api-id: API-13
+      security:
+        - studentAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: 接单成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AcceptOrderResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/orders/{order_id}/pickup:
+    post:
+      tags: [楼内接单与履约]
+      summary: 标记已取餐
+      description: 仅当前接单人可对「已接单」订单打点取餐，进入「已取餐」后为不可逆分界点，双方均不可撤回或放弃。
+      operationId: markOrderPickedUp
+      x-api-id: API-14
+      security:
+        - studentAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: 已取餐打点成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/PickupResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/orders/{order_id}/deliver:
+    post:
+      tags: [楼内接单与履约]
+      summary: 标记已送达
+      description: 仅当前接单人可对「已取餐」订单打点送达，必须提交送达留证照片地址；送达不触发资金结算，悬赏保持冻结。
+      operationId: markOrderDelivered
+      x-api-id: API-15
+      security:
+        - studentAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeliverRequest'
+      responses:
+        '200':
+          description: 已送达打点成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/DeliverResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/orders/{order_id}/abandon:
+    post:
+      tags: [楼内接单与履约]
+      summary: 放弃已接需求
+      description: |
+        仅当前接单人在未取餐前可放弃已接订单：未过原截止时间则清零接单人并回到「待接单」待接池，同时收回原接单人查看履约详情的权限；
+        若已达原截止时间则直接按超时关闭并原路退回。已取餐或之后状态一律拒绝。
+      operationId: abandonOrder
+      x-api-id: API-16
+      security:
+        - studentAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AbandonRequest'
+      responses:
+        '200':
+          description: 放弃成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AbandonResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/orders/{order_id}/appeals:
+    post:
+      tags: [申诉与纠纷处理（学生侧）]
+      summary: 提交申诉
+      description: |
+        仅订单发布人可在订单「已送达」且尚未确认收货时提交申诉；同一订单仅允许一笔有效申诉。
+        提交后订单转为「申诉中」、资金标记为「冻结待裁定」并进入管理员裁定队列。
+      operationId: submitAppeal
+      x-api-id: API-23
+      security:
+        - studentAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAppealRequest'
+      responses:
+        '200':
+          description: 申诉提交成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/CreateAppealResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/orders/{order_id}/appeal:
+    get:
+      tags: [申诉与纠纷处理（学生侧）]
+      summary: 查询订单关联的申诉详情与裁定结果
+      description: 仅该订单发布人或接单人可查看申诉进展、补充陈述与裁定结果；无关学生访问返回 403 并记录审计日志。
+      operationId: getOrderAppeal
+      x-api-id: API-24
+      security:
+        - studentAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderIdPath'
+      responses:
+        '200':
+          description: 申诉详情
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AppealDetailResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/appeals/{appeal_id}/supplements:
+    post:
+      tags: [申诉与纠纷处理（学生侧）]
+      summary: 补充申诉材料或陈述
+      description: 申诉处于「处理中」或「待补充材料」时，订单发布人或接单人可提交陈述与补充图片证据；已裁定终态禁止补充。
+      operationId: supplementAppeal
+      x-api-id: API-25
+      security:
+        - studentAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AppealIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SupplementAppealRequest'
+      responses:
+        '200':
+          description: 补充材料提交成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/SupplementAppealResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/wallet/overview:
+    get:
+      tags: [钱包与收入台账]
+      summary: 查询我的钱包概览
+      description: 返回可用余额、冻结中金额（按委托方/代取方明细区分）、冻结待裁定金额与累计已到账金额。
+      operationId: getWalletOverview
+      x-api-id: API-17
+      security:
+        - studentAuth: []
+      responses:
+        '200':
+          description: 钱包概览
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/WalletOverviewResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/wallet/flows:
+    get:
+      tags: [钱包与收入台账]
+      summary: 查询资金流水明细
+      description: 按时间倒序分页返回当前学生名下资金流水，支持按类型、状态与起止时间筛选，用于余额逐笔还原核对。
+      operationId: listWalletFlows
+      x-api-id: API-18
+      security:
+        - studentAuth: []
+      parameters:
+        - name: flow_type
+          in: query
+          required: false
+          description: 流水类型筛选
+          schema:
+            $ref: '#/components/schemas/FundFlowType'
+        - name: status
+          in: query
+          required: false
+          description: 流水状态筛选
+          schema:
+            $ref: '#/components/schemas/FundFlowStatus'
+        - $ref: '#/components/parameters/StartTime'
+        - $ref: '#/components/parameters/EndTime'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 分页资金流水
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/FundFlowListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/wallet/recharges:
+    post:
+      tags: [钱包与收入台账]
+      summary: 发起余额充值
+      description: 校验充值金额并调用第三方支付渠道下单，返回拉起收银台所需参数；余额以支付渠道异步回调 CB-01 验签入账为准。
+      operationId: createRecharge
+      x-api-id: API-19
+      security:
+        - studentAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RechargeRequest'
+      responses:
+        '200':
+          description: 充值预下单成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/RechargeResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/income/ledger:
+    get:
+      tags: [钱包与收入台账]
+      summary: 查询代取收入台账
+      description: |
+        面向代取学生区分「已到账」「冻结中」「冻结待裁定」与「履约中」：前两类冻结/待裁定金额不计入已到账合计；
+        履约中订单单独展示且不计入任何金额分类；无记录时返回金额为 0.00 的规范空态。
+      operationId: getIncomeLedger
+      x-api-id: API-20
+      security:
+        - studentAuth: []
+      parameters:
+        - name: start_date
+          in: query
+          required: false
+          description: 开始日期（含），格式 YYYY-MM-DD
+          schema:
+            type: string
+            format: date
+        - name: end_date
+          in: query
+          required: false
+          description: 结束日期（含），格式 YYYY-MM-DD
+          schema:
+            type: string
+            format: date
+        - name: ledger_status
+          in: query
+          required: false
+          description: 台账状态筛选
+          schema:
+            $ref: '#/components/schemas/IncomeLedgerStatus'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 收入台账与汇总
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/IncomeLedgerResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/withdrawals:
+    post:
+      tags: [钱包与收入台账]
+      summary: 发起收益提现
+      description: |
+        校验提现金额与收款信息后创建「处理中」提现申请，先扣减可用余额并记「提现」流水，再调用支付渠道自动打款。
+        冻结中与冻结待裁定金额不可提现；同一学生同时仅允许一笔「处理中」提现申请。
+      operationId: createWithdrawal
+      x-api-id: API-21
+      security:
+        - studentAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WithdrawalCreateRequest'
+      responses:
+        '200':
+          description: 提现申请已受理
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/WithdrawalResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    get:
+      tags: [钱包与收入台账]
+      summary: 查询提现记录列表
+      description: 分页查询本人历史及进行中的提现申请记录，支持按状态与起止时间筛选。
+      operationId: listWithdrawals
+      x-api-id: API-22
+      security:
+        - studentAuth: []
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: 提现申请状态筛选
+          schema:
+            $ref: '#/components/schemas/WithdrawalStatus'
+        - $ref: '#/components/parameters/StartTime'
+        - $ref: '#/components/parameters/EndTime'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 分页提现记录
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/WithdrawalListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/notifications:
+    get:
+      tags: [消息通知与公共支撑]
+      summary: 查询站内通知列表与未读计数
+      description: 查询当前学生接收的站内通知（订阅消息失败时的可靠兜底），返回总未读数量与分页通知列表。
+      operationId: listNotifications
+      x-api-id: API-26
+      security:
+        - studentAuth: []
+      parameters:
+        - name: is_read
+          in: query
+          required: false
+          description: 已读状态筛选；不传返回全部，false 仅返回未读，true 仅返回已读。
+          schema:
+            type: boolean
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 通知列表与未读计数
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/NotificationListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/notifications/read:
+    post:
+      tags: [消息通知与公共支撑]
+      summary: 标记通知已读
+      description: 将指定通知编号列表标记为已读，或通过 mark_all 一键清空全部未读；两者二选一必填。
+      operationId: markNotificationsRead
+      x-api-id: API-27
+      security:
+        - studentAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MarkNotificationsReadRequest'
+      responses:
+        '200':
+          description: 标记成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/MarkNotificationsReadResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/files/upload:
+    post:
+      tags: [消息通知与公共支撑]
+      summary: 上传图片附件
+      description: 统一图片上传接口，使用 multipart/form-data；支持送达留证照片、申诉/补充证据与 MVP 身份核验凭证，仅限常见图片格式与单张体积上限。
+      operationId: uploadFile
+      x-api-id: API-28
+      security:
+        - studentAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, purpose]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: 图片二进制内容，仅限 JPG / PNG / WebP 等常见格式，单张大小不超过平台上限。
+                purpose:
+                  $ref: '#/components/schemas/FilePurpose'
+      responses:
+        '200':
+          description: 上传成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/FileUploadResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          description: 图片体积超过平台上限
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '415':
+          description: 不支持的图片格式
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/admin/buildings:
+    get:
+      tags: [平台管理与运营治理]
+      summary: 查询全部楼栋白名单
+      description: 平台管理员查看所有已配置楼栋及启用/停用状态，支持状态、名称关键字与分页筛选。
+      operationId: adminListBuildings
+      x-api-id: API-30
+      security:
+        - adminAuth: []
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: 楼栋状态筛选
+          schema:
+            $ref: '#/components/schemas/EnableStatus'
+        - name: keyword
+          in: query
+          required: false
+          description: 楼栋名称关键字
+          schema:
+            type: string
+            maxLength: 50
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 分页楼栋列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AdminBuildingListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags: [平台管理与运营治理]
+      summary: 新增允许开展代取的楼栋
+      description: 向白名单新增宿舍楼栋，名称不可重复，新增后默认「启用」并即时允许绑定、发布与接单。
+      operationId: adminCreateBuilding
+      x-api-id: API-31
+      security:
+        - adminAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBuildingRequest'
+      responses:
+        '200':
+          description: 楼栋新增成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AdminBuildingItem'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/admin/buildings/{building_id}:
+    put:
+      tags: [平台管理与运营治理]
+      summary: 编辑楼栋信息
+      description: 修改已有楼栋名称等基础信息并保留变更操作日志，新名称不可与其他楼栋重名。
+      operationId: adminUpdateBuilding
+      x-api-id: API-32
+      security:
+        - adminAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BuildingIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateBuildingRequest'
+      responses:
+        '200':
+          description: 楼栋信息更新成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AdminBuildingItem'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/admin/buildings/{building_id}/disable:
+    post:
+      tags: [平台管理与运营治理]
+      summary: 停用楼栋
+      description: 将楼栋置为「停用」并即时禁止新绑定、新发布与新接单；存量进行中订单继续履约与结算，不强制关闭。
+      operationId: adminDisableBuilding
+      x-api-id: API-33
+      security:
+        - adminAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BuildingIdPath'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DisableBuildingRequest'
+      responses:
+        '200':
+          description: 楼栋已停用
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/DisableBuildingResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/admin/appeals:
+    get:
+      tags: [平台管理与运营治理]
+      summary: 查询申诉裁定队列与列表
+      description: 按提交时间排序分页查看待处理及历史申诉单，支持申诉状态与所属楼栋筛选。
+      operationId: adminListAppeals
+      x-api-id: API-34
+      security:
+        - adminAuth: []
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: 申诉状态筛选
+          schema:
+            $ref: '#/components/schemas/AppealStatus'
+        - name: building_id
+          in: query
+          required: false
+          description: 所属楼栋筛选
+          schema:
+            $ref: '#/components/schemas/Id'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 分页申诉列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AdminAppealListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/admin/appeals/{appeal_id}:
+    get:
+      tags: [平台管理与运营治理]
+      summary: 查阅申诉全量证据与订单留痕
+      description: 返回申诉基本信息、关联订单全量不脱敏信息、订单完整状态时间轴与留证、双方补充陈述时间线。
+      operationId: adminGetAppealDetail
+      x-api-id: API-35
+      security:
+        - adminAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AppealIdPath'
+      responses:
+        '200':
+          description: 申诉全量证据
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AdminAppealDetailResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/admin/appeals/{appeal_id}/request-supplement:
+    post:
+      tags: [平台管理与运营治理]
+      summary: 要求补充申诉材料
+      description: 管理员将申诉单置为「待补充材料」，订单保持「申诉中」且悬赏继续冻结，并向指定对象下发补充举证通知。
+      operationId: adminRequestAppealSupplement
+      x-api-id: API-36
+      security:
+        - adminAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AppealIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RequestSupplementRequest'
+      responses:
+        '200':
+          description: 已置为待补充材料并下发通知
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/RequestSupplementResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/admin/appeals/{appeal_id}/resolve:
+    post:
+      tags: [平台管理与运营治理]
+      summary: 作出申诉最终裁定
+      description: |
+        管理员作出二选一终局裁定并完成悬赏资金落账：裁定委托学生有理则原路退回；裁定代取学生有理则解冻结算。
+        已裁定申诉不可重裁（携带同一幂等键的重试除外）；裁定后异步通知双方。
+      operationId: adminResolveAppeal
+      x-api-id: API-37
+      security:
+        - adminAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AppealIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResolveAppealRequest'
+      responses:
+        '200':
+          description: 裁定完成
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ResolveAppealResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/admin/orders:
+    get:
+      tags: [平台管理与运营治理]
+      summary: 查询全平台订单列表
+      description: 管理员跨楼查看全平台订单，支持楼栋、状态、起止时间、订单编号或用户标识搜索与分页。
+      operationId: adminListOrders
+      x-api-id: API-38
+      security:
+        - adminAuth: []
+      parameters:
+        - name: building_id
+          in: query
+          required: false
+          description: 楼栋筛选
+          schema:
+            $ref: '#/components/schemas/Id'
+        - name: status
+          in: query
+          required: false
+          description: 订单状态筛选
+          schema:
+            $ref: '#/components/schemas/OrderStatus'
+        - $ref: '#/components/parameters/StartTime'
+        - $ref: '#/components/parameters/EndTime'
+        - name: keyword
+          in: query
+          required: false
+          description: 订单编号或用户标识搜索关键字
+          schema:
+            type: string
+            maxLength: 100
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 全平台分页订单列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AdminOrderListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/admin/fund-flows:
+    get:
+      tags: [平台管理与运营治理]
+      summary: 查询全平台交易资金流水
+      description: 管理员查看全平台冻结、解冻、退回、充值、提现、调账与冲正流水，用于交易审计与每日支付对账。
+      operationId: adminListFundFlows
+      x-api-id: API-39
+      security:
+        - adminAuth: []
+      parameters:
+        - name: owner_user_id
+          in: query
+          required: false
+          description: 归属用户筛选
+          schema:
+            $ref: '#/components/schemas/Id'
+        - name: order_id
+          in: query
+          required: false
+          description: 关联订单编号筛选
+          schema:
+            $ref: '#/components/schemas/Id'
+        - name: withdrawal_id
+          in: query
+          required: false
+          description: 关联提现申请编号筛选
+          schema:
+            $ref: '#/components/schemas/Id'
+        - name: flow_type
+          in: query
+          required: false
+          description: 流水类型筛选
+          schema:
+            $ref: '#/components/schemas/FundFlowType'
+        - name: status
+          in: query
+          required: false
+          description: 流水状态筛选
+          schema:
+            $ref: '#/components/schemas/FundFlowStatus'
+        - name: external_txn_no
+          in: query
+          required: false
+          description: 外部交易号搜索
+          schema:
+            type: string
+            maxLength: 128
+        - $ref: '#/components/parameters/StartTime'
+        - $ref: '#/components/parameters/EndTime'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 全平台分页资金流水
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AdminFundFlowListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/admin/wallet/adjust:
+    post:
+      tags: [平台管理与运营治理]
+      summary: 管理员人工调账
+      description: 管理员对指定学生可用余额执行人工增减，必须通过「调账」流水留痕，严禁直接修改数据库余额。
+      operationId: adminAdjustWallet
+      x-api-id: API-40
+      security:
+        - adminAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdjustWalletRequest'
+      responses:
+        '200':
+          description: 调账成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AdjustWalletResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/admin/students/{student_id}/verify:
+    post:
+      tags: [平台管理与运营治理]
+      summary: MVP 学生身份与学籍楼栋人工审核
+      description: |
+        MVP 阶段未对接学校统一身份认证前由平台运营人工核对学籍并核准白名单楼栋。
+        审核通过时 building_id 必填且楼栋必须启用；驳回时 remark 必填。后续接入校园统一认证后可退化为异常人工复核通道。
+      operationId: adminVerifyStudent
+      x-api-id: API-41
+      security:
+        - adminAuth: []
+      parameters:
+        - $ref: '#/components/parameters/StudentIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerifyStudentRequest'
+      responses:
+        '200':
+          description: 审核完成
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/VerifyStudentResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/callbacks/payment/recharge:
+    post:
+      tags: [外部支付回调]
+      summary: 支付渠道充值结果异步回调（CB-01）
+      description: |
+        第三方支付渠道通知充值结果。服务端强制验签；以外部交易号为全局幂等去重键，重复回调直接确认接收、绝不重复入账；
+        仅在支付成功且金额核对一致时增加可用余额并写入「充值」成功流水。
+      operationId: paymentRechargeCallback
+      x-api-id: CB-01
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/PaymentSignatureHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RechargeCallbackRequest'
+      responses:
+        '200':
+          description: 回调已确认接收
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CallbackAckResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: 渠道签名校验失败
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/callbacks/payment/payout:
+    post:
+      tags: [外部支付回调]
+      summary: 支付渠道提现打款结果异步回调（CB-02）
+      description: |
+        第三方支付渠道通知提现打款最终结果。服务端强制验签并按外部单号与原提现单号做幂等校验；
+        成功则将提现单置「已到账」并回填外部单号，失败则置「失败」并等额冲正回可用余额、记「冲正」流水。
+      operationId: paymentPayoutCallback
+      x-api-id: CB-02
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/PaymentSignatureHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PayoutCallbackRequest'
+      responses:
+        '200':
+          description: 回调已确认接收
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CallbackAckResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: 渠道签名校验失败
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+components:
+  securitySchemes:
+    studentAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: 学生端访问令牌。须通过学生登录接口获取，管理端令牌不可调用学生端接口。
+    adminAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: 平台管理员专用访问令牌。管理员账号停用后全部已签发令牌立即失效；学生令牌调用管理端接口返回 403。
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: 写操作唯一幂等键；服务端按「用户身份 + 接口动作 + 幂等键」识别重复请求并返回首次执行结果。
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 128
+      example: 3f2b1a8e-6d4c-4e2a-9b7f-0c1d2e3f4a5b
+    Page:
+      name: page
+      in: query
+      required: false
+      description: 当前页码，从 1 开始。
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    PageSize:
+      name: page_size
+      in: query
+      required: false
+      description: 每页条数，默认 20，最大不得超过 20。
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 20
+        default: 20
+    StartTime:
+      name: start_time
+      in: query
+      required: false
+      description: 起始时间（含），ISO 8601 带时区偏移。
+      schema:
+        type: string
+        format: date-time
+    EndTime:
+      name: end_time
+      in: query
+      required: false
+      description: 结束时间（含），ISO 8601 带时区偏移。
+      schema:
+        type: string
+        format: date-time
+    OrderIdPath:
+      name: order_id
+      in: path
+      required: true
+      description: 订单编号
+      schema:
+        $ref: '#/components/schemas/Id'
+    BuildingIdPath:
+      name: building_id
+      in: path
+      required: true
+      description: 楼栋编号
+      schema:
+        $ref: '#/components/schemas/Id'
+    AppealIdPath:
+      name: appeal_id
+      in: path
+      required: true
+      description: 申诉单编号
+      schema:
+        $ref: '#/components/schemas/Id'
+    StudentIdPath:
+      name: student_id
+      in: path
+      required: true
+      description: 学生用户编号
+      schema:
+        $ref: '#/components/schemas/Id'
+    PaymentSignatureHeader:
+      name: X-Payment-Signature
+      in: header
+      required: true
+      description: 支付渠道数字签名；服务端强制验签，具体签名算法与报文规范以支付渠道约定为准。
+      schema:
+        type: string
+
+  responses:
+    BadRequest:
+      description: 请求语法错误、必填字段缺失或参数格式非法（业务错误码段 10001-10999）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: 未携带令牌、令牌过期/无效，或登录凭证错误（业务错误码段 20001-20099）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: 身份合法但无权限、未绑定楼栋、跨楼越权或账号已停用（业务错误码段 20100-20999）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: 目标订单、楼栋、申诉单或通知记录不存在（业务错误码段 10100-10199）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Conflict:
+      description: 并发抢占失败、当前状态不允许迁移或存在互斥记录（业务错误码段 30001-30999）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    UnprocessableEntity:
+      description: 业务前置条件不满足、资金条件不足或楼栋未开放（业务错误码段 40001-60999）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    InternalServerError:
+      description: 服务内部异常（业务错误码段 90001-90999）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    BadGateway:
+      description: 外部支付/托管通道超时或返回失败（业务错误码段 90001-90999）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    ServiceUnavailable:
+      description: 外部支付/托管通道暂不可用，请稍后重试（业务错误码段 90001-90999）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+    Id:
+      type: string
+      maxLength: 64
+      description: 主键标识。契约统一按字符串传输以避免前端精度丢失，数据库实际类型（BIGINT / UUID）待接口文档第 12 章确认。
+      example: '10001'
+    Money:
+      type: string
+      pattern: '^\d+(\.\d{1,2})?$'
+      description: 人民币金额（元），以精确十进制字符串传输，最多两位小数；禁止浮点误差。数据库存储精度待接口文档第 12 章确认。
+      example: '12.50'
+    Timestamp:
+      type: string
+      format: date-time
+      description: 带东八区时区偏移的 ISO 8601 时间，如 2026-12-17T12:15:00+08:00。
+      example: '2026-12-17T12:15:00+08:00'
+
+    ApiResponse:
+      type: object
+      required: [code, message, data, request_id]
+      properties:
+        code:
+          type: integer
+          description: 业务状态码；成功固定为 0，失败返回五位分层业务错误码。
+          example: 0
+        message:
+          type: string
+          description: 面向前端的提示信息或联调排错说明。
+          example: 操作成功
+        data:
+          description: 业务数据体；具体结构见各接口 200 响应定义，失败时通常为空。
+        request_id:
+          type: string
+          description: 服务端为每次请求生成的全局唯一链路追踪编号。
+          example: req_20261217_8f3a2c
+    ErrorResponse:
+      type: object
+      required: [code, message, request_id]
+      properties:
+        code:
+          type: integer
+          description: 五位分层业务错误码；0 仅表示成功，失败时为非 0 错误码。
+          example: 10001
+        message:
+          type: string
+          description: 明确的中文错误原因或缺失字段提示。
+          example: 取餐凭证不能为空
+        data:
+          nullable: true
+          type: object
+          additionalProperties: true
+          description: 失败时通常为空；多字段表单校验失败时可能附带 errors 数组（每项含 field 与 message）。
+          example:
+            errors:
+              - field: reward_amount
+                message: 悬赏金额超出允许区间
+        request_id:
+          type: string
+          description: 全局唯一链路追踪编号。
+          example: req_20261217_8f3a2c
+
+    HealthResponse:
+      type: object
+      required: [status, service]
+      properties:
+        status:
+          type: string
+          description: 服务运行状态标识，如 ok。
+          example: ok
+        service:
+          type: string
+          description: 服务名称。
+          example: shunshoudai-backend
+    DbCheckResponse:
+      type: object
+      required: [connected, db_version, server_time]
+      properties:
+        connected:
+          type: boolean
+          description: 数据库连接池是否正常连通。
+          example: true
+        db_version:
+          type: string
+          description: 数据库版本号。
+          example: '8.0.36'
+        server_time:
+          $ref: '#/components/schemas/Timestamp'
+
+    EnableStatus:
+      type: string
+      enum: [enabled, disabled]
+      description: 启用 / 停用状态（楼栋、管理员账号共用）。
+      x-enumLabels:
+        enabled: 启用
+        disabled: 停用
+    StudentVerifyStatus:
+      type: string
+      enum: [unverified, reviewing, verified, rejected]
+      description: 学生认证状态。
+      x-enumLabels:
+        unverified: 未认证
+        reviewing: 审核中
+        verified: 已认证
+        rejected: 已驳回
+    OrderStatus:
+      type: string
+      enum: [pending_accept, accepted, picked_up, delivered, appealing, completed, closed, withdrawn]
+      description: 代取订单状态（8 态）。
+      x-enumLabels:
+        pending_accept: 待接单
+        accepted: 已接单
+        picked_up: 已取餐
+        delivered: 已送达
+        appealing: 申诉中
+        completed: 已完成
+        closed: 已关闭
+        withdrawn: 已撤回
+    OrderStatusGroup:
+      type: string
+      enum: [in_progress, pending_confirmation, history]
+      description: 订单状态分组：进行中（待接单/已接单/已取餐）、待确认与处理中（已送达/申诉中）、已终结历史（已完成/已关闭/已撤回）。
+      x-enumLabels:
+        in_progress: 进行中
+        pending_confirmation: 待确认与处理中
+        history: 已终结历史
+    FundEscrowStatus:
+      type: string
+      enum: [pending_freeze, freeze_failed, frozen, frozen_pending_arbitration, settled, refunded]
+      description: 资金托管状态。
+      x-enumLabels:
+        pending_freeze: 待冻结
+        freeze_failed: 冻结失败
+        frozen: 已冻结
+        frozen_pending_arbitration: 冻结待裁定
+        settled: 已解冻结算
+        refunded: 已原路退回
+    FundFlowType:
+      type: string
+      enum: [freeze, unfreeze, refund, recharge, withdraw, adjustment, reversal]
+      description: 资金流水类型。
+      x-enumLabels:
+        freeze: 冻结
+        unfreeze: 解冻
+        refund: 退回
+        recharge: 充值
+        withdraw: 提现
+        adjustment: 调账
+        reversal: 冲正
+    FundFlowStatus:
+      type: string
+      enum: [success, failed, frozen_pending_arbitration, processing]
+      description: 资金流水状态。
+      x-enumLabels:
+        success: 成功
+        failed: 失败
+        frozen_pending_arbitration: 冻结待裁定
+        processing: 处理中
+    WithdrawalStatus:
+      type: string
+      enum: [processing, paid, failed]
+      description: 提现申请状态。
+      x-enumLabels:
+        processing: 处理中
+        paid: 已到账
+        failed: 失败
+    AppealStatus:
+      type: string
+      enum: [processing, awaiting_supplement, resolved]
+      description: 申诉单状态。
+      x-enumLabels:
+        processing: 处理中
+        awaiting_supplement: 待补充材料
+        resolved: 已裁定
+    OperatorType:
+      type: string
+      enum: [student, admin, system]
+      description: 状态变更操作人类型。
+      x-enumLabels:
+        student: 学生
+        admin: 管理员
+        system: 系统
+    AppealReason:
+      type: string
+      enum: [not_delivered, wrong_order]
+      description: 申诉原因类别。
+      x-enumLabels:
+        not_delivered: 没送到门口
+        wrong_order: 送错餐
+    AppealResolution:
+      type: string
+      enum: [refund_publisher, pay_taker]
+      description: 申诉裁定结论（二选一互斥）。
+      x-enumLabels:
+        refund_publisher: 裁定委托学生有理（退回发布人）
+        pay_taker: 裁定报酬付给代取学生（解冻结算）
+    AppealPartyRole:
+      type: string
+      enum: [publisher, taker]
+      description: 申诉相关方角色。
+      x-enumLabels:
+        publisher: 委托方
+        taker: 代取方
+    AppealSupplementTarget:
+      type: string
+      enum: [publisher, taker, both]
+      description: 要求补充材料的目标对象。
+      x-enumLabels:
+        publisher: 委托方
+        taker: 代取方
+        both: 双方
+    IncomeLedgerStatus:
+      type: string
+      enum: [received, frozen, frozen_pending_arbitration, in_progress]
+      description: 代取收入台账状态。
+      x-enumLabels:
+        received: 已到账
+        frozen: 冻结中
+        frozen_pending_arbitration: 冻结待裁定
+        in_progress: 履约中
+    NotifyType:
+      type: string
+      enum: [order_accepted, picked_up, delivered, timeout_closed, appeal_and_resolution, withdrawal_result]
+      description: 通知业务类型。
+      x-enumLabels:
+        order_accepted: 接单通知
+        picked_up: 取餐通知
+        delivered: 送达通知
+        timeout_closed: 超时关闭提示
+        appeal_and_resolution: 申诉与裁定通知
+        withdrawal_result: 提现结果通知
+    NotifyChannel:
+      type: string
+      enum: [wechat_subscribe, in_app]
+      description: 通知发送渠道。
+      x-enumLabels:
+        wechat_subscribe: 微信订阅消息
+        in_app: 站内信降级
+    NotifySendResult:
+      type: string
+      enum: [success, failed, degraded]
+      description: 通道发送结果。
+      x-enumLabels:
+        success: 发送成功
+        failed: 发送失败
+        degraded: 已降级站内信
+    FilePurpose:
+      type: string
+      enum: [delivery_photo, appeal_evidence, identity_verification]
+      description: 上传图片的业务用途分类。
+      x-enumLabels:
+        delivery_photo: 送达照片
+        appeal_evidence: 申诉证据
+        identity_verification: 身份核验
+    PaymentChannel:
+      type: string
+      enum: [wechat_pay]
+      description: 支付渠道标识。
+      x-enumLabels:
+        wechat_pay: 微信支付
+    PaymentResultStatus:
+      type: string
+      enum: [success, failed]
+      description: 支付渠道回调结果状态。
+      x-enumLabels:
+        success: 成功
+        failed: 失败
+    AdjustDirection:
+      type: string
+      enum: [increase, decrease]
+      description: 人工调账方向。
+      x-enumLabels:
+        increase: 增加
+        decrease: 扣减
+    VerifyDecision:
+      type: string
+      enum: [approve, reject]
+      description: 学生身份与楼栋人工审核结论。
+      x-enumLabels:
+        approve: 通过并认证
+        reject: 驳回
+    FundSettlementDirection:
+      type: string
+      enum: [refund_to_publisher, settle_to_taker]
+      description: 申诉裁定后的最终资金结算方向。
+      x-enumLabels:
+        refund_to_publisher: 原路退回发布人
+        settle_to_taker: 解冻结算给代取学生
+    RefundStatus:
+      type: string
+      enum: [refunded, processing]
+      description: 撤回/关闭后的退款处理状态。
+      x-enumLabels:
+        refunded: 已退回可用余额
+        processing: 退款处理中
+
+    StudentLoginRequest:
+      type: object
+      required: [campus_account, credential]
+      properties:
+        wechat_code:
+          type: string
+          description: 微信登录临时凭证（可选），用于关联微信用户标识与后续订阅消息推送。
+        campus_account:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: 学号 / 校园账号。
+        credential:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: 校园账号校验凭证（密码或身份核验码）。
+        credential_type:
+          type: string
+          enum: [password, verification_code]
+          default: password
+          description: 校验凭证类型，默认密码。
+        name:
+          type: string
+          maxLength: 50
+          description: 学生姓名；首次登录登记时必填。
+        phone:
+          type: string
+          maxLength: 20
+          description: 联系电话；首次登录登记时必填。
+        claimed_building_id:
+          $ref: '#/components/schemas/Id'
+        claimed_building_name:
+          type: string
+          maxLength: 100
+          description: 申报或核验出的学籍楼栋名称（MVP 人工审核或校园认证回传时使用）。
+    StudentProfile:
+      type: object
+      required: [user_id, name, campus_account, verify_status]
+      properties:
+        user_id:
+          $ref: '#/components/schemas/Id'
+        name:
+          type: string
+          description: 学生姓名。
+        campus_account:
+          type: string
+          description: 校园账号。
+        verify_status:
+          $ref: '#/components/schemas/StudentVerifyStatus'
+    BuildingVerification:
+      type: object
+      required: [is_whitelisted, is_enabled]
+      properties:
+        building_id:
+          type: string
+          nullable: true
+          description: 学籍楼栋编号；未核验出楼栋时为空。
+        building_name:
+          type: string
+          nullable: true
+          description: 学籍楼栋名称。
+        is_whitelisted:
+          type: boolean
+          description: 楼栋是否在平台白名单中。
+        is_enabled:
+          type: boolean
+          description: 楼栋当前是否处于启用状态。
+        message:
+          type: string
+          nullable: true
+          description: 楼栋核验提示，如「当前楼栋未开放代取」。
+    StudentLoginResponse:
+      type: object
+      required: [access_token, token_type, expires_in, student, building_verification, binding_completed]
+      properties:
+        access_token:
+          type: string
+          description: 学生端 JWT 访问令牌。
+        token_type:
+          type: string
+          example: Bearer
+        expires_in:
+          type: integer
+          description: 令牌有效期（秒）。
+          example: 7200
+        student:
+          $ref: '#/components/schemas/StudentProfile'
+        building_verification:
+          $ref: '#/components/schemas/BuildingVerification'
+        binding_completed:
+          type: boolean
+          description: 是否已完成楼栋绑定；前端据此决定进入本楼首页、停留绑定确认页或跳转等待审核。
+    BindBuildingRequest:
+      type: object
+      required: [building_id]
+      properties:
+        building_id:
+          $ref: '#/components/schemas/Id'
+    BindBuildingResponse:
+      type: object
+      required: [student_id, building_id, building_name, building_status, can_trade]
+      properties:
+        student_id:
+          $ref: '#/components/schemas/Id'
+        building_id:
+          $ref: '#/components/schemas/Id'
+        building_name:
+          type: string
+        building_status:
+          $ref: '#/components/schemas/EnableStatus'
+        can_trade:
+          type: boolean
+          description: 当前是否已具备本楼发布与接单交易权限。
+    StudentMeResponse:
+      type: object
+      required: [user_id, name, campus_account, phone_masked, verify_status, available_balance]
+      properties:
+        user_id:
+          $ref: '#/components/schemas/Id'
+        name:
+          type: string
+        campus_account:
+          type: string
+        phone_masked:
+          type: string
+          description: 脱敏手机号。
+          example: 138****8000
+        verify_status:
+          $ref: '#/components/schemas/StudentVerifyStatus'
+        building_id:
+          type: string
+          nullable: true
+          description: 已绑定楼栋编号；未绑定时为空。
+        building_name:
+          type: string
+          nullable: true
+          description: 已绑定楼栋名称。
+        building_status:
+          type: string
+          nullable: true
+          description: 所绑楼栋当前启用/停用状态；未绑定时为空。
+          allOf:
+            - $ref: '#/components/schemas/EnableStatus'
+        available_balance:
+          $ref: '#/components/schemas/Money'
+    AdminLoginRequest:
+      type: object
+      required: [account, password]
+      properties:
+        account:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: 管理员姓名或工号。
+        password:
+          type: string
+          format: password
+          minLength: 1
+          description: 登录密码。
+    AdminProfile:
+      type: object
+      required: [admin_id, name, employee_no, status]
+      properties:
+        admin_id:
+          $ref: '#/components/schemas/Id'
+        name:
+          type: string
+        employee_no:
+          type: string
+          description: 工号。
+        status:
+          $ref: '#/components/schemas/EnableStatus'
+    AdminLoginResponse:
+      type: object
+      required: [access_token, token_type, expires_in, admin]
+      properties:
+        access_token:
+          type: string
+          description: 管理员专用 JWT 访问令牌。
+        token_type:
+          type: string
+          example: Bearer
+        expires_in:
+          type: integer
+          description: 令牌有效期（秒）。
+          example: 7200
+        admin:
+          $ref: '#/components/schemas/AdminProfile'
+    EnabledBuilding:
+      type: object
+      required: [building_id, name, status]
+      properties:
+        building_id:
+          $ref: '#/components/schemas/Id'
+        name:
+          type: string
+          description: 楼栋名称。
+        status:
+          $ref: '#/components/schemas/EnableStatus'
+    EnabledBuildingListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/EnabledBuilding'
+
+    CreateOrderRequest:
+      type: object
+      required: [pickup_point, pickup_proof, dorm_room, target_floor, reward_amount, accept_time_limit_minutes]
+      properties:
+        pickup_point:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: 取餐点名称，如「东门外卖柜」或「楼下西侧货架」。
+        pickup_proof:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: 取餐凭证：外卖平台取餐码、货架编号或餐品外观特征。
+        dorm_room:
+          type: string
+          minLength: 1
+          maxLength: 50
+          description: 目标寝室号，如「408」。
+        target_floor:
+          description: 目标楼层，支持整数或楼层文本（如 4 或「4层」）。
+          oneOf:
+            - type: integer
+              minimum: 1
+            - type: string
+              minLength: 1
+              maxLength: 20
+        reward_amount:
+          description: 悬赏金额，须为合法正数并落在平台单笔允许区间内（如 1.00 元至 20.00 元）。
+          allOf:
+            - $ref: '#/components/schemas/Money'
+        accept_time_limit_minutes:
+          type: integer
+          minimum: 1
+          description: 接单时限（分钟），代表需求方可等待的最大接单窗口。
+          example: 15
+    CreateOrderResponse:
+      type: object
+      required: [order_id, status, building_id, building_name, reward_amount, escrow_status, published_at, accept_deadline, remaining_seconds]
+      properties:
+        order_id:
+          $ref: '#/components/schemas/Id'
+        status:
+          description: 订单状态，创建成功固定为待接单。
+          allOf:
+            - $ref: '#/components/schemas/OrderStatus'
+        building_id:
+          $ref: '#/components/schemas/Id'
+        building_name:
+          type: string
+        reward_amount:
+          $ref: '#/components/schemas/Money'
+        escrow_status:
+          description: 资金托管状态，创建成功固定为已冻结。
+          allOf:
+            - $ref: '#/components/schemas/FundEscrowStatus'
+        published_at:
+          $ref: '#/components/schemas/Timestamp'
+        accept_deadline:
+          $ref: '#/components/schemas/Timestamp'
+        remaining_seconds:
+          type: integer
+          minimum: 0
+          description: 当前剩余可接单秒数（以服务端时钟为准）。
+    OrderSummary:
+      type: object
+      required: [order_id, building_id, building_name, status, status_group, last_status_changed_at, reward_amount, published_at, accept_deadline, fund_status_summary, readonly]
+      properties:
+        order_id:
+          $ref: '#/components/schemas/Id'
+        building_id:
+          $ref: '#/components/schemas/Id'
+        building_name:
+          type: string
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        status_group:
+          $ref: '#/components/schemas/OrderStatusGroup'
+        last_status_changed_at:
+          $ref: '#/components/schemas/Timestamp'
+        reward_amount:
+          $ref: '#/components/schemas/Money'
+        published_at:
+          $ref: '#/components/schemas/Timestamp'
+        accept_deadline:
+          $ref: '#/components/schemas/Timestamp'
+        remaining_seconds:
+          type: integer
+          nullable: true
+          minimum: 0
+          description: 剩余可接单秒数；仅待接单状态有效，其余状态为空。
+        fund_status_summary:
+          type: string
+          description: 资金状态摘要，如已冻结、冻结待裁定、已到账、已原路退回。
+        readonly:
+          type: boolean
+          description: 是否只读（终结态为 true）。
+    OrderListResponse:
+      type: object
+      required: [items, total, page, page_size]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrderSummary'
+        total:
+          type: integer
+          description: 总记录数。
+        page:
+          type: integer
+          description: 当前页码。
+        page_size:
+          type: integer
+          description: 每页条数。
+    PoolOrderItem:
+      type: object
+      required: [order_id, reward_amount, target_floor, published_at, accept_deadline, remaining_seconds, is_own_order]
+      properties:
+        order_id:
+          $ref: '#/components/schemas/Id'
+        reward_amount:
+          $ref: '#/components/schemas/Money'
+        target_floor:
+          type: string
+          description: 目标楼层（仅展示楼层，不含完整寝室号）。
+          example: '4'
+        published_at:
+          $ref: '#/components/schemas/Timestamp'
+        accept_deadline:
+          $ref: '#/components/schemas/Timestamp'
+        remaining_seconds:
+          type: integer
+          minimum: 0
+        is_own_order:
+          type: boolean
+          description: 是否为当前学生本人发布的订单。
+    PoolListResponse:
+      type: object
+      required: [building_id, building_name, server_time, items, total, page, page_size]
+      properties:
+        building_id:
+          $ref: '#/components/schemas/Id'
+        building_name:
+          type: string
+        server_time:
+          $ref: '#/components/schemas/Timestamp'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PoolOrderItem'
+        total:
+          type: integer
+        page:
+          type: integer
+        page_size:
+          type: integer
+    OrderFulfillment:
+      type: object
+      description: 履约字段（按脱敏规范裁剪；非参与方或无权限字段为 null）。
+      properties:
+        pickup_point:
+          type: string
+          nullable: true
+        pickup_proof:
+          type: string
+          nullable: true
+        dorm_room:
+          type: string
+          nullable: true
+        target_floor:
+          type: string
+          nullable: true
+        publisher_phone:
+          type: string
+          nullable: true
+          description: 发布人联系电话（按需脱敏或直连联系）。
+        taker_phone:
+          type: string
+          nullable: true
+          description: 接单人联系电话（按需脱敏或直连联系）。
+    StatusLogItem:
+      type: object
+      required: [log_id, to_status, operator_type, operator_masked, created_at]
+      properties:
+        log_id:
+          $ref: '#/components/schemas/Id'
+        from_status:
+          type: string
+          nullable: true
+          description: 变更前状态；初始记录为空。
+          allOf:
+            - $ref: '#/components/schemas/OrderStatus'
+        to_status:
+          $ref: '#/components/schemas/OrderStatus'
+        operator_type:
+          $ref: '#/components/schemas/OperatorType'
+        operator_masked:
+          type: string
+          description: 操作人脱敏标识。
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        remark:
+          type: string
+          nullable: true
+          description: 备注说明。
+        delivery_photo_url:
+          type: string
+          nullable: true
+          description: 送达留证照片地址（仅送达等节点有值）。
+    AppealSummary:
+      type: object
+      required: [appeal_id, status]
+      properties:
+        appeal_id:
+          $ref: '#/components/schemas/Id'
+        status:
+          $ref: '#/components/schemas/AppealStatus'
+        resolution:
+          type: string
+          nullable: true
+          description: 裁定结论；未裁定时为空。
+          allOf:
+            - $ref: '#/components/schemas/AppealResolution'
+        resolved_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 裁定时间；未裁定时为空。
+    OrderDetailResponse:
+      type: object
+      required: [order_id, building_id, building_name, status, reward_amount, published_at, accept_time_limit_minutes, accept_deadline, escrow_status, readonly, status_timeline]
+      properties:
+        order_id:
+          $ref: '#/components/schemas/Id'
+        building_id:
+          $ref: '#/components/schemas/Id'
+        building_name:
+          type: string
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        reward_amount:
+          $ref: '#/components/schemas/Money'
+        published_at:
+          $ref: '#/components/schemas/Timestamp'
+        accept_time_limit_minutes:
+          type: integer
+          description: 接单时限（分钟）。
+        accept_deadline:
+          $ref: '#/components/schemas/Timestamp'
+        escrow_status:
+          $ref: '#/components/schemas/FundEscrowStatus'
+        settlement_status:
+          type: string
+          nullable: true
+          description: 资金结算状态摘要（如已到账、已原路退回）；未结算时为空。
+        readonly:
+          type: boolean
+          description: 是否只读操作标识（终结态为 true）。
+        fulfillment:
+          type: object
+          nullable: true
+          description: 履约字段；仅当前接单人或发布人可见完整信息，其他情况裁剪或为 null。
+          allOf:
+            - $ref: '#/components/schemas/OrderFulfillment'
+        status_timeline:
+          type: array
+          description: 按时间升序排列的全生命周期状态变更时间轴。
+          items:
+            $ref: '#/components/schemas/StatusLogItem'
+        appeal_summary:
+          type: object
+          nullable: true
+          description: 关联申诉摘要；订单曾进入申诉时有值。
+          allOf:
+            - $ref: '#/components/schemas/AppealSummary'
+    OrderPreviewResponse:
+      type: object
+      required: [order_id, building_id, building_name, status, reward_amount, target_floor, accept_time_limit_minutes, published_at, accept_deadline, remaining_seconds]
+      properties:
+        order_id:
+          $ref: '#/components/schemas/Id'
+        building_id:
+          $ref: '#/components/schemas/Id'
+        building_name:
+          type: string
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        reward_amount:
+          $ref: '#/components/schemas/Money'
+        target_floor:
+          type: string
+          description: 目标楼层（脱敏预览仅展示楼层）。
+        accept_time_limit_minutes:
+          type: integer
+        published_at:
+          $ref: '#/components/schemas/Timestamp'
+        accept_deadline:
+          $ref: '#/components/schemas/Timestamp'
+        remaining_seconds:
+          type: integer
+          minimum: 0
+    WithdrawOrderRequest:
+      type: object
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+          description: 可选撤回原因说明。
+    WithdrawOrderResponse:
+      type: object
+      required: [order_id, status, refund_status, refund_amount, updated_at]
+      properties:
+        order_id:
+          $ref: '#/components/schemas/Id'
+        status:
+          description: 更新后状态，固定为已撤回。
+          allOf:
+            - $ref: '#/components/schemas/OrderStatus'
+        refund_status:
+          $ref: '#/components/schemas/RefundStatus'
+        refund_amount:
+          $ref: '#/components/schemas/Money'
+        external_refund_no:
+          type: string
+          nullable: true
+          description: 外部退款单号；退款处理中或渠道未返回时为空。
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+    ConfirmReceiptResponse:
+      type: object
+      required: [order_id, status, settlement_amount, fund_status, completed_at]
+      properties:
+        order_id:
+          $ref: '#/components/schemas/Id'
+        status:
+          description: 当前状态，固定为已完成。
+          allOf:
+            - $ref: '#/components/schemas/OrderStatus'
+        settlement_amount:
+          $ref: '#/components/schemas/Money'
+        fund_status:
+          description: 资金状态，固定为已解冻结算。
+          allOf:
+            - $ref: '#/components/schemas/FundEscrowStatus'
+        external_settlement_no:
+          type: string
+          nullable: true
+          description: 外部结算交易号。
+        completed_at:
+          $ref: '#/components/schemas/Timestamp'
+    AcceptOrderResponse:
+      type: object
+      required: [order_id, status, accepted_at, fulfillment]
+      properties:
+        order_id:
+          $ref: '#/components/schemas/Id'
+        status:
+          description: 当前状态，固定为已接单。
+          allOf:
+            - $ref: '#/components/schemas/OrderStatus'
+        accepted_at:
+          $ref: '#/components/schemas/Timestamp'
+        fulfillment:
+          type: object
+          description: 接单成功后解锁的完整履约信息。
+          required: [pickup_point, pickup_proof, dorm_room, target_floor, publisher_phone]
+          properties:
+            pickup_point:
+              type: string
+            pickup_proof:
+              type: string
+            dorm_room:
+              type: string
+            target_floor:
+              type: string
+            publisher_phone:
+              type: string
+              description: 委托人联系电话（按脱敏规范返回）。
+    PickupResponse:
+      type: object
+      required: [order_id, status, picked_up_at, status_log]
+      properties:
+        order_id:
+          $ref: '#/components/schemas/Id'
+        status:
+          description: 更新后状态，固定为已取餐。
+          allOf:
+            - $ref: '#/components/schemas/OrderStatus'
+        picked_up_at:
+          $ref: '#/components/schemas/Timestamp'
+        status_log:
+          $ref: '#/components/schemas/StatusLogItem'
+    DeliverRequest:
+      type: object
+      required: [delivery_photo_url]
+      properties:
+        delivery_photo_url:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: 送达留证照片访问地址，须先通过 API-28 上传并获得有效凭证地址。
+        remark:
+          type: string
+          maxLength: 500
+          description: 可选送达备注，如「已挂在 408 门把手」。
+    DeliverResponse:
+      type: object
+      required: [order_id, status, delivery_photo_url, delivered_at, escrow_status]
+      properties:
+        order_id:
+          $ref: '#/components/schemas/Id'
+        status:
+          description: 更新后状态，固定为已送达。
+          allOf:
+            - $ref: '#/components/schemas/OrderStatus'
+        delivery_photo_url:
+          type: string
+        delivered_at:
+          $ref: '#/components/schemas/Timestamp'
+        escrow_status:
+          description: 资金托管状态，送达后仍为已冻结。
+          allOf:
+            - $ref: '#/components/schemas/FundEscrowStatus'
+    AbandonRequest:
+      type: object
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+          description: 可选放弃原因。
+    AbandonResponse:
+      type: object
+      required: [order_id, result_status, operated_at]
+      properties:
+        order_id:
+          $ref: '#/components/schemas/Id'
+        result_status:
+          description: 处置结果状态：未超时回池为待接单；已达原截止时间则直接转已关闭。
+          allOf:
+            - $ref: '#/components/schemas/OrderStatus'
+        remaining_seconds:
+          type: integer
+          nullable: true
+          minimum: 0
+          description: 回池后的剩余可接单秒数；转已关闭时为空。
+        operated_at:
+          $ref: '#/components/schemas/Timestamp'
+
+    WalletOverviewResponse:
+      type: object
+      required: [available_balance, frozen_amount, frozen_as_publisher_amount, frozen_as_taker_amount, frozen_pending_arbitration_amount, total_received_amount]
+      properties:
+        available_balance:
+          $ref: '#/components/schemas/Money'
+        frozen_amount:
+          $ref: '#/components/schemas/Money'
+        frozen_as_publisher_amount:
+          description: 冻结中金额中作为委托方已发布未终结悬赏的明细。
+          allOf:
+            - $ref: '#/components/schemas/Money'
+        frozen_as_taker_amount:
+          description: 冻结中金额中作为代取方已送达待确认悬赏的明细。
+          allOf:
+            - $ref: '#/components/schemas/Money'
+        frozen_pending_arbitration_amount:
+          $ref: '#/components/schemas/Money'
+        total_received_amount:
+          $ref: '#/components/schemas/Money'
+    FundFlowItem:
+      type: object
+      required: [flow_id, flow_type, amount, status, occurred_at]
+      properties:
+        flow_id:
+          $ref: '#/components/schemas/Id'
+        flow_type:
+          $ref: '#/components/schemas/FundFlowType'
+        amount:
+          $ref: '#/components/schemas/Money'
+        status:
+          $ref: '#/components/schemas/FundFlowStatus'
+        order_id:
+          type: string
+          nullable: true
+          description: 关联订单编号；充值、提现等无关联订单时为空。
+        withdrawal_id:
+          type: string
+          nullable: true
+          description: 关联提现申请编号；非提现相关流水为空。
+        external_txn_no:
+          type: string
+          nullable: true
+          description: 外部交易号。
+        occurred_at:
+          $ref: '#/components/schemas/Timestamp'
+        remark:
+          type: string
+          nullable: true
+          description: 备注 / 原因说明。
+    FundFlowListResponse:
+      type: object
+      required: [items, total, page, page_size]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/FundFlowItem'
+        total:
+          type: integer
+        page:
+          type: integer
+        page_size:
+          type: integer
+    RechargeRequest:
+      type: object
+      required: [amount, payment_channel]
+      properties:
+        amount:
+          description: 充值金额，须为正数且不超过平台单笔充值上限。
+          allOf:
+            - $ref: '#/components/schemas/Money'
+        payment_channel:
+          $ref: '#/components/schemas/PaymentChannel'
+    RechargeResponse:
+      type: object
+      required: [recharge_order_id, external_prepay_id, amount, pay_params]
+      properties:
+        recharge_order_id:
+          $ref: '#/components/schemas/Id'
+        external_prepay_id:
+          type: string
+          description: 外部支付预下单号。
+        amount:
+          $ref: '#/components/schemas/Money'
+        pay_params:
+          type: object
+          additionalProperties:
+            type: string
+          description: 供前端唤起支付收银台所需的签名与参数集合，键值随支付渠道而定。
+    IncomeSummary:
+      type: object
+      required: [received_total, frozen_total, frozen_pending_arbitration_total]
+      properties:
+        received_total:
+          $ref: '#/components/schemas/Money'
+        frozen_total:
+          $ref: '#/components/schemas/Money'
+        frozen_pending_arbitration_total:
+          $ref: '#/components/schemas/Money'
+    IncomeLedgerItem:
+      type: object
+      required: [order_id, building_id, building_name, reward_amount, ledger_status, updated_at]
+      properties:
+        order_id:
+          $ref: '#/components/schemas/Id'
+        building_id:
+          $ref: '#/components/schemas/Id'
+        building_name:
+          type: string
+        reward_amount:
+          $ref: '#/components/schemas/Money'
+        ledger_status:
+          $ref: '#/components/schemas/IncomeLedgerStatus'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+        refund_or_withdrawal_status:
+          type: string
+          nullable: true
+          description: 原路退回或已提现关联状态摘要。
+    InProgressOrderItem:
+      type: object
+      required: [order_id, status, reward_amount, updated_at]
+      properties:
+        order_id:
+          $ref: '#/components/schemas/Id'
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        reward_amount:
+          $ref: '#/components/schemas/Money'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+    IncomeLedgerResponse:
+      type: object
+      required: [summary, items, total, page, page_size, in_progress_orders]
+      properties:
+        summary:
+          $ref: '#/components/schemas/IncomeSummary'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/IncomeLedgerItem'
+        total:
+          type: integer
+        page:
+          type: integer
+        page_size:
+          type: integer
+        in_progress_orders:
+          type: array
+          description: 处于已接单或已取餐的履约中订单，不计入上述任何金额分类。
+          items:
+            $ref: '#/components/schemas/InProgressOrderItem'
+    WithdrawalCreateRequest:
+      type: object
+      required: [amount, payout_method, payout_account]
+      properties:
+        amount:
+          description: 提现金额，须为正数、不低于平台最低提现额且不超过当前可用余额。
+          allOf:
+            - $ref: '#/components/schemas/Money'
+        payout_method:
+          type: string
+          example: wechat_balance
+          description: 收款方式类型，MVP 以微信零钱账户为主，可扩展其他收款方式。
+        payout_account:
+          type: string
+          maxLength: 128
+          description: 收款账号信息（如微信零钱账户标识或收款账户信息）。
+    WithdrawalResponse:
+      type: object
+      required: [withdrawal_id, amount, payout_method_masked, status, submitted_at]
+      properties:
+        withdrawal_id:
+          $ref: '#/components/schemas/Id'
+        amount:
+          $ref: '#/components/schemas/Money'
+        payout_method_masked:
+          type: string
+          description: 脱敏后的收款方式。
+        status:
+          description: 当前状态，申请成功后固定为处理中。
+          allOf:
+            - $ref: '#/components/schemas/WithdrawalStatus'
+        external_payout_no:
+          type: string
+          nullable: true
+          description: 受理的外部打款单号。
+        submitted_at:
+          $ref: '#/components/schemas/Timestamp'
+    WithdrawalItem:
+      type: object
+      required: [withdrawal_id, amount, payout_method_masked, status, applied_at]
+      properties:
+        withdrawal_id:
+          $ref: '#/components/schemas/Id'
+        amount:
+          $ref: '#/components/schemas/Money'
+        payout_method_masked:
+          type: string
+        status:
+          $ref: '#/components/schemas/WithdrawalStatus'
+        external_no:
+          type: string
+          nullable: true
+        applied_at:
+          $ref: '#/components/schemas/Timestamp'
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 到账或失败时间。
+        failure_reason:
+          type: string
+          nullable: true
+          description: 失败原因摘要。
+    WithdrawalListResponse:
+      type: object
+      required: [items, total, page, page_size]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/WithdrawalItem'
+        total:
+          type: integer
+        page:
+          type: integer
+        page_size:
+          type: integer
+
+    CreateAppealRequest:
+      type: object
+      required: [reason, description]
+      properties:
+        reason:
+          $ref: '#/components/schemas/AppealReason'
+        description:
+          type: string
+          minLength: 1
+          maxLength: 2000
+          description: 详细情况说明。
+        evidence_urls:
+          type: array
+          description: 现场照片证据地址列表（可选，通过 API-28 上传获得）。
+          items:
+            type: string
+          maxItems: 9
+    CreateAppealResponse:
+      type: object
+      required: [appeal_id, order_id, order_status, appeal_status, fund_status, submitted_at]
+      properties:
+        appeal_id:
+          $ref: '#/components/schemas/Id'
+        order_id:
+          $ref: '#/components/schemas/Id'
+        order_status:
+          description: 订单当前状态，固定为申诉中。
+          allOf:
+            - $ref: '#/components/schemas/OrderStatus'
+        appeal_status:
+          description: 申诉单状态，固定为处理中。
+          allOf:
+            - $ref: '#/components/schemas/AppealStatus'
+        fund_status:
+          description: 资金状态，固定为冻结待裁定。
+          allOf:
+            - $ref: '#/components/schemas/FundEscrowStatus'
+        submitted_at:
+          $ref: '#/components/schemas/Timestamp'
+    AppealSupplementItem:
+      type: object
+      required: [supplement_id, submitter_role, statement, submitted_at]
+      properties:
+        supplement_id:
+          $ref: '#/components/schemas/Id'
+        submitter_role:
+          $ref: '#/components/schemas/AppealPartyRole'
+        statement:
+          type: string
+          description: 补充陈述说明。
+        attachments:
+          type: array
+          description: 补充图片证据地址列表。
+          items:
+            type: string
+        submitted_at:
+          $ref: '#/components/schemas/Timestamp'
+    AppealResolutionDetail:
+      type: object
+      required: [result, reason, resolved_at]
+      properties:
+        result:
+          $ref: '#/components/schemas/AppealResolution'
+        reason:
+          type: string
+          description: 裁定理由。
+        resolved_at:
+          $ref: '#/components/schemas/Timestamp'
+        resolver_id:
+          type: string
+          nullable: true
+          description: 裁定人编号（管理员）。
+    AppealDetailResponse:
+      type: object
+      required: [appeal_id, order_id, reason, description, initial_attachments, status, supplements]
+      properties:
+        appeal_id:
+          $ref: '#/components/schemas/Id'
+        order_id:
+          $ref: '#/components/schemas/Id'
+        reason:
+          $ref: '#/components/schemas/AppealReason'
+        description:
+          type: string
+        initial_attachments:
+          type: array
+          items:
+            type: string
+        status:
+          $ref: '#/components/schemas/AppealStatus'
+        supplements:
+          type: array
+          items:
+            $ref: '#/components/schemas/AppealSupplementItem'
+        resolution:
+          type: object
+          nullable: true
+          description: 裁定结果；未裁定时为空。
+          allOf:
+            - $ref: '#/components/schemas/AppealResolutionDetail'
+    SupplementAppealRequest:
+      type: object
+      required: [statement]
+      properties:
+        statement:
+          type: string
+          minLength: 1
+          maxLength: 2000
+          description: 补充陈述说明。
+        evidence_urls:
+          type: array
+          description: 补充图片证据地址列表（可选）。
+          items:
+            type: string
+          maxItems: 9
+    SupplementAppealResponse:
+      type: object
+      required: [supplement_id, submitter_role, submitted_at, appeal_status]
+      properties:
+        supplement_id:
+          $ref: '#/components/schemas/Id'
+        submitter_role:
+          $ref: '#/components/schemas/AppealPartyRole'
+        submitted_at:
+          $ref: '#/components/schemas/Timestamp'
+        appeal_status:
+          $ref: '#/components/schemas/AppealStatus'
+    AdminAppealListItem:
+      type: object
+      required: [appeal_id, order_id, building_name, reward_amount, reason, status, submitted_at]
+      properties:
+        appeal_id:
+          $ref: '#/components/schemas/Id'
+        order_id:
+          $ref: '#/components/schemas/Id'
+        building_name:
+          type: string
+        reward_amount:
+          $ref: '#/components/schemas/Money'
+        reason:
+          $ref: '#/components/schemas/AppealReason'
+        status:
+          $ref: '#/components/schemas/AppealStatus'
+        submitted_at:
+          $ref: '#/components/schemas/Timestamp'
+        resolver_id:
+          type: string
+          nullable: true
+          description: 裁定人编号；未裁定时为空。
+        resolved_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 裁定时间；未裁定时为空。
+    AdminAppealListResponse:
+      type: object
+      required: [items, total, page, page_size]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AdminAppealListItem'
+        total:
+          type: integer
+        page:
+          type: integer
+        page_size:
+          type: integer
+    AdminAppealOrderInfo:
+      type: object
+      required: [order_id, building_id, building_name, publisher_id, publisher_name, pickup_point, pickup_proof, dorm_room, target_floor, reward_amount, status, escrow_status]
+      properties:
+        order_id:
+          $ref: '#/components/schemas/Id'
+        building_id:
+          $ref: '#/components/schemas/Id'
+        building_name:
+          type: string
+        publisher_id:
+          $ref: '#/components/schemas/Id'
+        publisher_name:
+          type: string
+        publisher_phone:
+          type: string
+          nullable: true
+          description: 发布人联系电话（管理员查看全量信息）。
+        taker_id:
+          type: string
+          nullable: true
+        taker_name:
+          type: string
+          nullable: true
+        taker_phone:
+          type: string
+          nullable: true
+        pickup_point:
+          type: string
+        pickup_proof:
+          type: string
+        dorm_room:
+          type: string
+        target_floor:
+          type: string
+        reward_amount:
+          $ref: '#/components/schemas/Money'
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        escrow_status:
+          $ref: '#/components/schemas/FundEscrowStatus'
+    AdminAppealDetailResponse:
+      type: object
+      required: [appeal_id, order_id, reason, description, initial_attachments, status, fund_status, order, timeline, supplements]
+      properties:
+        appeal_id:
+          $ref: '#/components/schemas/Id'
+        order_id:
+          $ref: '#/components/schemas/Id'
+        reason:
+          $ref: '#/components/schemas/AppealReason'
+        description:
+          type: string
+        initial_attachments:
+          type: array
+          items:
+            type: string
+        status:
+          $ref: '#/components/schemas/AppealStatus'
+        fund_status:
+          description: 资金状态，申诉中固定为冻结待裁定。
+          allOf:
+            - $ref: '#/components/schemas/FundEscrowStatus'
+        order:
+          $ref: '#/components/schemas/AdminAppealOrderInfo'
+        timeline:
+          type: array
+          description: 订单完整状态时间轴与留证（不脱敏）。
+          items:
+            $ref: '#/components/schemas/StatusLogItem'
+        supplements:
+          type: array
+          description: 双方补充陈述与补充材料时间线。
+          items:
+            $ref: '#/components/schemas/AppealSupplementItem'
+        resolution:
+          type: object
+          nullable: true
+          description: 裁定结果；未裁定时为空。
+          allOf:
+            - $ref: '#/components/schemas/AppealResolutionDetail'
+    NotificationDispatchResult:
+      type: object
+      required: [success, channels]
+      properties:
+        success:
+          type: boolean
+          description: 通知是否至少有一个渠道发送成功或已成功降级为站内信。
+        channels:
+          type: array
+          items:
+            $ref: '#/components/schemas/NotifyChannel'
+        failure_reason:
+          type: string
+          nullable: true
+          description: 发送失败原因摘要。
+    RequestSupplementRequest:
+      type: object
+      required: [instruction, target]
+      properties:
+        instruction:
+          type: string
+          minLength: 1
+          maxLength: 1000
+          description: 需要补充说明的指引文本。
+        target:
+          $ref: '#/components/schemas/AppealSupplementTarget'
+    RequestSupplementResponse:
+      type: object
+      required: [appeal_id, status, notification_result]
+      properties:
+        appeal_id:
+          $ref: '#/components/schemas/Id'
+        status:
+          description: 申诉单更新后状态，固定为待补充材料。
+          allOf:
+            - $ref: '#/components/schemas/AppealStatus'
+        notification_result:
+          $ref: '#/components/schemas/NotificationDispatchResult'
+    ResolveAppealRequest:
+      type: object
+      required: [result, reason]
+      properties:
+        result:
+          $ref: '#/components/schemas/AppealResolution'
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 2000
+          description: 裁定理由（必填，须留存可追溯记录）。
+    ResolveAppealResponse:
+      type: object
+      required: [appeal_id, appeal_status, order_id, order_status, fund_settlement_direction, resolver_id, resolved_at, reason]
+      properties:
+        appeal_id:
+          $ref: '#/components/schemas/Id'
+        appeal_status:
+          description: 申诉单状态，固定为已裁定。
+          allOf:
+            - $ref: '#/components/schemas/AppealStatus'
+        order_id:
+          $ref: '#/components/schemas/Id'
+        order_status:
+          description: 订单更新后状态，固定为已完成。
+          allOf:
+            - $ref: '#/components/schemas/OrderStatus'
+        fund_settlement_direction:
+          $ref: '#/components/schemas/FundSettlementDirection'
+        resolver_id:
+          $ref: '#/components/schemas/Id'
+        resolved_at:
+          $ref: '#/components/schemas/Timestamp'
+        reason:
+          type: string
+
+    NotificationItem:
+      type: object
+      required: [notification_id, type, title, content, channel, send_result, jump_path, is_read, created_at]
+      properties:
+        notification_id:
+          $ref: '#/components/schemas/Id'
+        order_id:
+          type: string
+          nullable: true
+          description: 关联订单编号；无关联订单时为空。
+        type:
+          $ref: '#/components/schemas/NotifyType'
+        title:
+          type: string
+          description: 通知标题。
+        content:
+          type: string
+          description: 通知正文内容。
+        channel:
+          $ref: '#/components/schemas/NotifyChannel'
+        send_result:
+          $ref: '#/components/schemas/NotifySendResult'
+        jump_path:
+          type: string
+          description: 业务跳转路径（小程序页面路由）。
+        is_read:
+          type: boolean
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+    NotificationListResponse:
+      type: object
+      required: [unread_count, items, total, page, page_size]
+      properties:
+        unread_count:
+          type: integer
+          minimum: 0
+          description: 当前总未读消息数量（用于 Tab 红点）。
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/NotificationItem'
+        total:
+          type: integer
+        page:
+          type: integer
+        page_size:
+          type: integer
+    MarkNotificationsReadRequest:
+      type: object
+      description: notification_ids 与 mark_all 二选一必填。
+      properties:
+        notification_ids:
+          type: array
+          description: 需要标记已读的通知编号列表。
+          items:
+            $ref: '#/components/schemas/Id'
+        mark_all:
+          type: boolean
+          description: 是否将全部未读通知一键标记为已读。
+      oneOf:
+        - required: [notification_ids]
+        - required: [mark_all]
+    MarkNotificationsReadResponse:
+      type: object
+      required: [updated_count, unread_count]
+      properties:
+        updated_count:
+          type: integer
+          minimum: 0
+          description: 本次更新的条数。
+        unread_count:
+          type: integer
+          minimum: 0
+          description: 更新后剩余的未读通知计数。
+    FileUploadResponse:
+      type: object
+      required: [file_id, url]
+      properties:
+        file_id:
+          $ref: '#/components/schemas/Id'
+        url:
+          type: string
+          description: 可访问的图片资源地址，后续传入送达、申诉等业务接口。
+
+    AdminBuildingItem:
+      type: object
+      required: [building_id, name, status, created_at, updated_at]
+      properties:
+        building_id:
+          $ref: '#/components/schemas/Id'
+        name:
+          type: string
+          description: 楼栋名称。
+        status:
+          $ref: '#/components/schemas/EnableStatus'
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+    AdminBuildingListResponse:
+      type: object
+      required: [items, total, page, page_size]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AdminBuildingItem'
+        total:
+          type: integer
+        page:
+          type: integer
+        page_size:
+          type: integer
+    CreateBuildingRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: 楼栋名称，非空且不可与已有楼栋重复。
+    UpdateBuildingRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: 新的楼栋名称，非空且不与其他楼栋重名。
+    DisableBuildingRequest:
+      type: object
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+          description: 可选停用原因备注。
+    DisableBuildingResponse:
+      type: object
+      required: [building_id, status, affected_in_progress_orders]
+      properties:
+        building_id:
+          $ref: '#/components/schemas/Id'
+        status:
+          description: 更新后状态，固定为停用。
+          allOf:
+            - $ref: '#/components/schemas/EnableStatus'
+        affected_in_progress_orders:
+          type: integer
+          minimum: 0
+          description: 受影响但不会被强制关闭的当前在途进行中订单数量提示。
+    AdminOrderItem:
+      type: object
+      required: [order_id, building_id, building_name, publisher_id, reward_amount, status, escrow_status, created_at, accept_deadline]
+      properties:
+        order_id:
+          $ref: '#/components/schemas/Id'
+        building_id:
+          $ref: '#/components/schemas/Id'
+        building_name:
+          type: string
+        publisher_id:
+          $ref: '#/components/schemas/Id'
+        publisher_name:
+          type: string
+          nullable: true
+        taker_id:
+          type: string
+          nullable: true
+        taker_name:
+          type: string
+          nullable: true
+        reward_amount:
+          $ref: '#/components/schemas/Money'
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        escrow_status:
+          $ref: '#/components/schemas/FundEscrowStatus'
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        accept_deadline:
+          $ref: '#/components/schemas/Timestamp'
+    AdminOrderListResponse:
+      type: object
+      required: [items, total, page, page_size]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AdminOrderItem'
+        total:
+          type: integer
+        page:
+          type: integer
+        page_size:
+          type: integer
+    AdminFundFlowItem:
+      allOf:
+        - $ref: '#/components/schemas/FundFlowItem'
+        - type: object
+          required: [owner_user_id]
+          properties:
+            owner_user_id:
+              $ref: '#/components/schemas/Id'
+            owner_name:
+              type: string
+              nullable: true
+              description: 归属用户姓名。
+            adjust_admin_id:
+              type: string
+              nullable: true
+              description: 调账管理员编号（人工调账流水有值）。
+    AdminFundFlowListResponse:
+      type: object
+      required: [items, total, page, page_size]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AdminFundFlowItem'
+        total:
+          type: integer
+        page:
+          type: integer
+        page_size:
+          type: integer
+    AdjustWalletRequest:
+      type: object
+      required: [student_id, direction, amount, reason]
+      properties:
+        student_id:
+          $ref: '#/components/schemas/Id'
+        direction:
+          $ref: '#/components/schemas/AdjustDirection'
+        amount:
+          description: 调账金额，须为正数。
+          allOf:
+            - $ref: '#/components/schemas/Money'
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: 调账原因说明（必填，非空文本）。
+    AdjustWalletResponse:
+      type: object
+      required: [flow_id, student_id, amount, balance_after, admin_id, operated_at]
+      properties:
+        flow_id:
+          $ref: '#/components/schemas/Id'
+        student_id:
+          $ref: '#/components/schemas/Id'
+        amount:
+          $ref: '#/components/schemas/Money'
+        direction:
+          $ref: '#/components/schemas/AdjustDirection'
+        balance_after:
+          $ref: '#/components/schemas/Money'
+        admin_id:
+          $ref: '#/components/schemas/Id'
+        operated_at:
+          $ref: '#/components/schemas/Timestamp'
+    VerifyStudentRequest:
+      type: object
+      required: [decision]
+      properties:
+        decision:
+          $ref: '#/components/schemas/VerifyDecision'
+        building_id:
+          type: string
+          nullable: true
+          description: 核准的所属楼栋编号；审核通过（approve）时必填，且楼栋必须处于启用状态。
+        remark:
+          type: string
+          nullable: true
+          maxLength: 500
+          description: 审核备注或驳回原因；驳回（reject）时必填。
+    VerifyStudentResponse:
+      type: object
+      required: [student_id, verify_status, verified_at]
+      properties:
+        student_id:
+          $ref: '#/components/schemas/Id'
+        verify_status:
+          description: 更新后的认证状态（已认证或已驳回）。
+          allOf:
+            - $ref: '#/components/schemas/StudentVerifyStatus'
+        building_id:
+          type: string
+          nullable: true
+          description: 核准绑定的楼栋编号。
+        building_name:
+          type: string
+          nullable: true
+          description: 核准绑定的楼栋名称。
+        verified_at:
+          $ref: '#/components/schemas/Timestamp'
+
+    RechargeCallbackRequest:
+      type: object
+      required: [external_txn_no, recharge_order_id, amount, status]
+      properties:
+        external_txn_no:
+          type: string
+          maxLength: 128
+          description: 支付渠道外部交易号，作为充值入账的全局幂等去重键。
+        recharge_order_id:
+          $ref: '#/components/schemas/Id'
+        amount:
+          $ref: '#/components/schemas/Money'
+        status:
+          $ref: '#/components/schemas/PaymentResultStatus'
+        paid_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 渠道支付完成时间。
+        failure_reason:
+          type: string
+          nullable: true
+          description: 支付失败或超时原因（仅 status=failed 时有值）。
+    PayoutCallbackRequest:
+      type: object
+      required: [external_payout_no, withdrawal_id, status]
+      properties:
+        external_payout_no:
+          type: string
+          maxLength: 128
+          description: 支付渠道外部打款单号，与提现单号共同参与幂等校验。
+        withdrawal_id:
+          $ref: '#/components/schemas/Id'
+        amount:
+          description: 渠道回传的打款金额（用于核对，可选）。
+          allOf:
+            - $ref: '#/components/schemas/Money'
+        status:
+          $ref: '#/components/schemas/PaymentResultStatus'
+        paid_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 渠道打款完成时间。
+        failure_reason:
+          type: string
+          nullable: true
+          description: 打款失败原因（仅 status=failed 时有值）。
+    CallbackAckResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: integer
+          description: 接收确认码，0 表示已确认接收。
+          example: 0
+        message:
+          type: string
+          description: 确认说明。
+          example: success
+
+
