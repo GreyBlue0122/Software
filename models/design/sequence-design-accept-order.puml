@@ -1,0 +1,68 @@
+@startuml sequence-design-accept-order
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 180
+skinparam defaultFontName "Microsoft YaHei"
+
+title 设计级顺序图 — 接单（幂等 + 原子抢占）
+
+actor "代取学生" as Carrier
+participant "OrderHandler" as H
+participant "OrderService" as S
+participant "IdempotencyGuard" as IG
+participant "TxManager" as TX
+participant "AuthService" as Auth
+participant "OrderRepository" as R
+participant "StatusLogRepository" as L
+participant "NotificationService" as N
+database "MySQL" as DB
+
+Carrier -> H : POST /api/v1/orders/{id}/accept\nIdempotency-Key: k
+H -> H : 解析 JWT，得到 actor_id/role
+H -> S : accept(AcceptOrderCmd{order_id, carrier_id, key})
+S -> TX : begin()
+S -> IG : begin(actor, "order.accept", k)
+IG -> DB : INSERT processing / 查询已有 idempotency_record
+
+alt 命中已完成 key（唯一约束冲突后读取）
+  IG --> S : 返回首次 2xx 响应
+  S -> TX : rollback()
+  S --> H : 返回缓存结果
+  H --> Carrier : 200（幂等返回，不重复接单）
+else 首次执行（processing 记录插入成功）
+  S -> Auth : 校验认证状态、绑定楼栋、楼栋启用
+  Auth --> S : 通过 / 403 / 422
+
+  S -> R : conditionalAccept(order_id, carrier_id, building_id)
+  R -> DB : UPDATE take_order\nSET taker_id=?, status='accepted',\n    accepted_at=NOW(3), version=version+1\nWHERE id=? AND building_id=?\n  AND status='pending_accept'\n  AND deadline_at > NOW(3)\n  AND publisher_id <> ?
+  DB --> R : affected_rows
+
+  alt affected_rows = 1
+    R --> S : accepted
+    S -> L : insert status_log(accepted, student, carrier)
+    S -> IG : complete(200, response_body)
+    S -> TX : commit()
+    S -> N : post-commit notifyOrderAccepted(order_id)
+    S --> H : OrderView
+    H --> Carrier : 200 accepted
+  else affected_rows = 0
+    R -> DB : 读取订单当前快照/楼栋/发布人/截止时间
+    DB --> R : 当前快照
+    R --> S : 推导失败原因
+    S -> TX : rollback()
+    S --> H : 404 不存在 / 403 跨楼 / 409 已接或过期 / 422 自接
+    H --> Carrier : 对应错误响应（不写状态日志）
+  end
+end
+
+note over S, DB
+  affected_rows=0 时必须在同一事务内读取快照以给出可解释的错误，
+  但不能把“已被接走”与“跨楼”混成同一个 409。
+
+  idempotency_record 与业务写入放在同一事务，唯一约束
+  (actor_role, actor_id, action, key) 负责并发去重。
+  未抢到唯一约束的请求等待首次事务提交后读取 completed 结果；
+  若首次事务回滚，则失败请求可重新执行，绝不能重复执行 UPDATE。
+end note
+@enduml
