@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>顺手带 · 学生端原型</title>
+  <link rel="stylesheet" href="/student/style.css" />
+</head>
+<body>
+  <div class="phone">
+    <header class="topbar">
+      <h1 id="title">顺手带</h1>
+      <p id="subtitle">校园外卖楼内代取 · 学生端原型</p>
+    </header>
+    <main id="app" class="page"></main>
+    <nav id="tabs" class="tabs hidden">
+      <button data-tab="pool">待接</button>
+      <button data-tab="publish">发布</button>
+      <button data-tab="orders">订单</button>
+      <button data-tab="inbox">消息</button>
+      <button data-tab="me">我的</button>
+    </nav>
+  </div>
+  <div id="toast" class="toast hidden"></div>
+  <script src="/student/app.js"></script>
+</body>
+</html>
