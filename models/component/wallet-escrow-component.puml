@@ -1,0 +1,51 @@
+@startuml wallet-escrow-component
+skinparam shadowing false
+skinparam componentStyle rectangle
+skinparam defaultFontName "Microsoft YaHei"
+skinparam nodesep 60
+skinparam ranksep 50
+
+title 「顺手带」构件图 — 资金与托管构件（Wallet & Escrow）
+
+package "资金与托管构件" {
+  component "WalletHandler\n（钱包/提现 API）" as WH
+  component "PaymentCallbackHandler\n（CB-01/CB-02）" as CBH
+  component "WalletService\n（余额/流水/提现）" as WS
+  component "EscrowService\n（订单级冻结与结算）" as ES
+  component "LedgerRepository\n（托管/流水/余额）" as LR
+  component "PaymentAdapter\n（支付渠道抽象）" as PA
+  component "LocalEscrowAdapter\n（MVP 本地账本）" as LEA
+  component "RetryJob\n（失败重试）" as RJ
+  component "ReconciliationJob\n（对账/守恒校验）" as RC
+  component "IdempotencyGuard" as IG
+}
+
+component "OrderService" as OS
+component "AuthService" as Auth
+database "MySQL" as DB
+component "WeChatPayAdapter\n（真实渠道，后续）" as WXPAY
+
+WH --> WS
+CBH --> WS
+WS --> ES
+WS --> LR
+WS --> PA
+WS --> IG
+WS ..> Auth : 身份/楼栋校验
+ES --> PA : hold / release / refund
+PA <|.. LEA
+PA <|.. WXPAY
+RJ --> WS
+RC --> LR
+LR --> DB
+LEA --> LR
+OS ..> ES : 订单生命周期调用
+
+note bottom of ES
+  order_escrow 保证一订单一份托管记录；
+  冻结/解冻/退回均为带条件的原子状态迁移。
+  MVP 的 LocalEscrowAdapter 与业务写入同事务；
+  真实渠道不得在本地数据库事务内等待网络，
+  需要 hold/reserve + 确认、补偿、重试与对账。
+end note
+@enduml

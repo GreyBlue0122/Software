@@ -1,0 +1,76 @@
+@startuml sequence-design-confirm-settle
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 180
+skinparam defaultFontName "Microsoft YaHei"
+
+title 设计级顺序图 — 确认收货并解冻结算（本地账本事务）
+
+actor "委托学生" as Publisher
+participant "OrderHandler" as H
+participant "OrderService" as S
+participant "IdempotencyGuard" as IG
+participant "TxManager" as TX
+participant "OrderRepository" as R
+participant "StatusLogRepository" as L
+participant "EscrowService" as ES
+participant "PaymentAdapter\n(LocalEscrowAdapter)" as PA
+participant "LedgerRepository" as LR
+participant "NotificationService" as N
+database "MySQL" as DB
+
+Publisher -> H : POST /api/v1/orders/{id}/confirm-receipt\nIdempotency-Key: k
+H -> S : confirmReceipt(ConfirmReceiptCmd{order_id, publisher_id, key})
+S -> TX : begin()
+S -> IG : begin(actor, "order.confirm_receipt", k)
+IG -> DB : INSERT processing / 查询已有 idempotency_record
+
+alt 命中已完成 key（唯一约束冲突后读取）
+  IG --> S : 首次 2xx 响应
+  S -> TX : rollback()
+  S --> H : 返回缓存结果
+  H --> Publisher : 200（不重复划账）
+else 首次执行（processing 记录插入成功）
+  S -> R : lockOrder(order_id)
+  R -> DB : SELECT ... FROM take_order WHERE id=? FOR UPDATE
+  DB --> R : order 快照
+  R --> S : order
+
+  alt order.status = delivered 且 publisher_id 匹配
+    S -> ES : settle(order_id, payee_id, amount)
+    ES -> PA : release(order_id, payee_id, amount)
+    PA -> LR : update order_escrow\nfrozen -> settled\n（带原状态条件）
+    LR -> DB : UPDATE order_escrow SET status='settled', ...\nWHERE order_id=? AND status='frozen'
+    DB --> LR : affected_rows
+    LR -> DB : UPDATE student SET available_balance=available_balance+?\nWHERE id=payee_id
+    LR -> DB : INSERT fund_flow(unfreeze, success, amount, order_id, payee_id)
+    LR --> PA : settled
+    PA --> ES : settled
+    ES --> S : EscrowView(settled)
+    S -> R : update order delivered -> completed
+    R -> DB : UPDATE take_order SET status='completed', ...\nWHERE id=? AND status='delivered'
+    S -> L : insert status_log(completed, student, publisher)
+    S -> IG : complete(200, response_body)
+    S -> TX : commit()
+    S -> N : post-commit notifySettled(order_id)
+    S --> H : OrderView(completed)
+    H --> Publisher : 200 completed
+  else 已完成（重复点击，非同一 key）
+    S -> TX : rollback()
+    S --> H : 200 当前已完成结果（不再写流水）
+    H --> Publisher : 200 completed
+  else 非发布人 / 状态不是已送达
+    S -> TX : rollback()
+    S --> H : 403 / 409
+    H --> Publisher : 错误响应
+  end
+end
+
+note over S, ES
+  MVP 使用 LocalEscrowAdapter，资金状态与订单完成在同一 MySQL 事务提交。
+  真实支付渠道接入时，外部解冻调用不能放在本地事务内：
+  先把订单留在 delivered，写 order_escrow 处理中/重试任务，提交后再调用渠道；
+  渠道成功后用幂等回调推进到 completed。该变化必须新增 ADR 修订。
+end note
+@enduml

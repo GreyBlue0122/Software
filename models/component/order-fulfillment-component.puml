@@ -1,0 +1,47 @@
+@startuml order-fulfillment-component
+skinparam shadowing false
+skinparam componentStyle rectangle
+skinparam defaultFontName "Microsoft YaHei"
+skinparam nodesep 60
+skinparam ranksep 50
+
+title 「顺手带」构件图 — 订单履约构件（Order Fulfillment）
+
+package "订单履约构件" {
+  component "OrderHandler\n（HTTP/Auth 适配）" as H
+  component "OrderService\n（用例编排）" as OS
+  component "OrderRepository\n（订单/状态日志）" as Repo
+  component "OrderStateGuard\n（状态迁移校验）" as SG
+  component "IdempotencyGuard\n（幂等记录）" as IG
+  component "OrderQueryService\n（待接池/订单查询）" as QS
+  component "OrderTimeoutJob\n（超时关闭）" as TJ
+}
+
+component "AuthService" as Auth
+component "EscrowService" as Escrow
+component "NotificationService" as Notify
+component "TxManager" as TX
+database "MySQL" as DB
+
+H --> OS
+H --> QS
+OS --> Repo
+OS --> SG
+OS --> IG
+OS --> TX
+TJ --> OS
+QS --> Repo
+Repo --> DB
+QS --> DB
+
+OS ..> Auth : 校验认证/楼栋/账号状态
+OS ..> Escrow : freeze / settle / refund\n（同一数据库事务，本地账本 MVP）
+OS ..> Notify : 提交后异步事件
+
+note bottom of OS
+  订单构件只写 take_order 与 status_log。
+  order_escrow、fund_flow 等资金数据由 EscrowService 写入。
+  接单使用带状态/截止时间条件的原子 UPDATE；
+  所有写操作由 OrderService 开启事务并写状态日志。
+end note
+@enduml
