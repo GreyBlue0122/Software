@@ -101,3 +101,24 @@ textarea { min-height: 84px; resize: vertical; }
 .chips button.active { border-color: var(--brand); color: var(--brand); }
 .empty { text-align: center; color: var(--muted); padding: 28px 8px; }
 a { color: var(--brand); }
+.input-error { border-color: var(--danger) !important; background: #fff8f7 !important; }
+.field-err { color: var(--danger); font-size: 12px; margin: 4px 0 0; min-height: 16px; }
+.field-err:empty { display: none; }
+.warn-box {
+  background: #fde8e6; border: 1px solid #f5c2be; color: var(--danger);
+  border-radius: 12px; padding: 10px 12px; font-size: 13px; margin: 8px 0;
+}
+.preview-box {
+  background: #fffaf2; border: 1px dashed var(--line);
+  border-radius: 14px; padding: 12px; margin-top: 10px;
+}
+.quick-chips { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 4px; }
+.quick-chips button {
+  border: 1px solid var(--line); background: #fff; border-radius: 999px;
+  padding: 4px 10px; font-size: 12px; color: var(--muted); cursor: pointer;
+}
+.quick-chips button.active {
+  border-color: var(--brand); color: var(--brand); background: #fff3ed; font-weight: 600;
+}
+.char-count { text-align: right; color: var(--muted); font-size: 12px; margin: 2px 0 0; }
+.hint-text { color: var(--muted); font-size: 12px; margin: 4px 0 0; }
