@@ -140,32 +140,46 @@ function renderLogin() {
         <button class="btn secondary" data-acc="20230002">李四 · 朋园3号楼 · 同楼接单</button>
         <button class="btn secondary" data-acc="20230003">王五 · 朋园5号楼 · 跨楼隔离对照</button>
         <button class="btn secondary" data-acc="20230004">赵六 · 审核中 · 未认证</button>
+        <button class="btn secondary" data-acc="20230005">孙七 · 朋园7号楼 · 已认证待绑定（US-01）</button>
       </div>
       <p class="muted" style="margin-top:10px">管理端入口：<a href="/admin/">/admin/</a>　工号 A001 / admin123</p>
     </div>
     <div class="card">
       <p class="muted">首次使用可登记新账号，提交后进入人工审核。</p>
       <label>新账号</label><input id="newAccount" placeholder="学号" />
-      <label>姓名</label><input id="newName" />
-      <label>手机号</label><input id="newPhone" />
+      <label>登录密码</label><input id="newPassword" type="password" placeholder="设置登录密码（至少 6 位）" />
+      <label>姓名</label><input id="newName" placeholder="真实姓名" />
+      <label>手机号</label><input id="newPhone" placeholder="用于订单联络（脱敏展示）" />
       <label>申报楼栋</label>
       <select id="newBuilding"></select>
       <div class="actions"><button class="btn ghost" id="regBtn">提交审核</button></div>
     </div>
   `;
   api("/api/v1/buildings/enabled").then((data) => {
-    $("newBuilding").innerHTML = data.items.map((b) => `<option value="${b.building_id}">${b.name}</option>`).join("");
+    $("newBuilding").innerHTML = data.items.map((b) => `<option value="${esc(b.building_id)}">${esc(b.name)}</option>`).join("");
   });
   $("loginBtn").onclick = () => doLogin($("account").value, $("password").value);
   $("regBtn").onclick = async () => {
+    const newAccount = $("newAccount").value.trim();
+    const newPassword = $("newPassword").value.trim();
+    const newName = $("newName").value.trim();
+    const newPhone = $("newPhone").value.trim();
+    if (!newAccount || !newPassword || !newName || !newPhone) {
+      toast("请完整填写学号、密码、姓名与手机号");
+      return;
+    }
+    if (newPassword.length < 6) {
+      toast("登录密码长度至少 6 位");
+      return;
+    }
     try {
       const data = await api("/api/v1/auth/student/login", {
         method: "POST",
         body: JSON.stringify({
-          campus_account: $("newAccount").value,
-          credential: "123456",
-          name: $("newName").value,
-          phone: $("newPhone").value,
+          campus_account: newAccount,
+          credential: newPassword,
+          name: newName,
+          phone: newPhone,
           claimed_building_id: $("newBuilding").value,
         }),
       });
@@ -198,34 +212,99 @@ async function doLogin(account, password) {
 
 function renderWait() {
   showTabs(false);
-  setHeader("等待审核", state.me.name);
-  app.innerHTML = `<div class="card"><p>当前认证状态：<b>${state.me.verify_status}</b></p>
-    <p class="muted">MVP 阶段由管理员人工审核学籍与楼栋。通过后才能发布和接单。</p>
-    <div class="actions"><button class="btn secondary" id="out">退出</button></div></div>`;
+  const rejected = state.me.verify_status === "rejected";
+  setHeader(rejected ? "审核未通过" : "等待审核", state.me.name);
+  const statusLabel = { unverified: "未认证", reviewing: "审核中", rejected: "已驳回" }[state.me.verify_status] || state.me.verify_status;
+  app.innerHTML = `<div class="card">
+    <p>当前认证状态：<b>${esc(statusLabel)}</b></p>
+    ${rejected
+      ? `<div class="warn-box">驳回原因：${esc(state.me.reject_remark || "管理员未填写详细说明，请核对信息后重新提交。")}</div>
+         <p class="muted">核对学籍与楼栋信息后，输入原登录密码重新提交审核。</p>
+         <label>姓名</label><input id="reName" value="${esc(state.me.name)}" />
+         <label>手机号</label><input id="rePhone" placeholder="请重新填写手机号" />
+         <label>申报楼栋</label><select id="reBuilding"></select>
+         <label>原登录密码（确认身份）</label><input id="rePassword" type="password" placeholder="输入注册时的登录密码" />
+         <div class="actions">
+           <button class="btn" id="resubmitBtn">重新提交审核</button>
+           <button class="btn secondary" id="out">退出登录</button>
+         </div>`
+      : `<p class="muted">MVP 阶段由管理员人工审核学籍与楼栋。通过后才能发布和接单。</p>
+         <div class="actions">
+           <button class="btn" id="refreshVerify">刷新审核状态</button>
+           <button class="btn secondary" id="out">退出登录</button>
+         </div>`}
+  </div>`;
   $("out").onclick = logout;
+  if ($("refreshVerify")) $("refreshVerify").onclick = boot;
+  if (rejected) {
+    api("/api/v1/buildings/enabled").then((data) => {
+      $("reBuilding").innerHTML = data.items.map((b) => `<option value="${esc(b.building_id)}">${esc(b.name)}</option>`).join("");
+    });
+    $("resubmitBtn").onclick = async () => {
+      const name = $("reName").value.trim();
+      const phone = $("rePhone").value.trim();
+      const password = $("rePassword").value.trim();
+      if (!name || !phone || !password) {
+        toast("请完整填写姓名、手机号和原登录密码");
+        return;
+      }
+      try {
+        const data = await api("/api/v1/auth/student/login", {
+          method: "POST",
+          body: JSON.stringify({
+            campus_account: state.me.campus_account,
+            credential: password,
+            name,
+            phone,
+            claimed_building_id: $("reBuilding").value,
+            resubmit: true,
+          }),
+        });
+        state.token = data.access_token;
+        localStorage.setItem("ssd_token", state.token);
+        toast("已重新提交审核");
+        boot();
+      } catch (e) { toast(e.message); }
+    };
+  }
 }
 
 async function renderBind() {
   showTabs(false);
   setHeader("确认绑定楼栋", "绑定后只能操作本楼需求");
-  const data = await api("/api/v1/buildings/enabled");
-  const current = data.items.find((b) => b.building_id === state.me.building_id) || data.items[0];
+  const hasBuilding = Boolean(state.me.building_id && state.me.building_name);
+  const enabled = state.me.building_status === "enabled";
+  const canBind = hasBuilding && enabled;
   app.innerHTML = `<div class="card">
     <p>系统核验你的学籍楼栋为：</p>
-    <p class="money" style="font-size:22px">${state.me.building_name || current?.name || "未核准"}</p>
-    <p class="muted">确认后授予仅本楼的发布与接单权限，不能自行跨楼改绑。</p>
-    <div class="actions"><button class="btn" id="bindBtn">确认绑定</button></div>
+    <p class="money" style="font-size:22px">${esc(hasBuilding ? state.me.building_name : "尚未核准楼栋")}</p>
+    ${!hasBuilding
+      ? `<div class="warn-box">暂未获取到已核准的学籍楼栋，请联系平台管理员处理。</div>`
+      : (!enabled
+        ? `<div class="warn-box">当前楼栋（${esc(state.me.building_name)}）未开放代取或已停用，暂时无法绑定。</div>`
+        : `<p class="muted">确认后授予仅本楼的发布与接单权限，不能自行跨楼改绑。</p>`)}
+    <div class="actions">
+      <button class="btn" id="bindBtn" ${canBind ? "" : "disabled"}>确认绑定</button>
+      <button class="btn secondary" id="out">退出登录</button>
+    </div>
   </div>`;
-  $("bindBtn").onclick = async () => {
-    try {
-      await api("/api/v1/auth/student/bind-building", {
-        method: "POST",
-        body: JSON.stringify({ building_id: state.me.building_id || current.building_id }),
-      });
-      toast("绑定成功");
-      boot();
-    } catch (e) { toast(e.message); }
-  };
+  $("out").onclick = logout;
+  if (canBind) {
+    $("bindBtn").onclick = async () => {
+      $("bindBtn").disabled = true;
+      try {
+        await api("/api/v1/auth/student/bind-building", {
+          method: "POST",
+          body: JSON.stringify({ building_id: state.me.building_id }),
+        });
+        toast("绑定成功");
+        boot();
+      } catch (e) {
+        $("bindBtn").disabled = false;
+        toast(e.message);
+      }
+    };
+  }
 }
 
 function logout() {
@@ -296,40 +375,298 @@ async function openPreview(orderId) {
   } catch (e) { toast(e.message); }
 }
 
-function renderPublish() {
-  setHeader("发布代取", `${state.me.building_name} · 楼栋自动带出且不可改`);
+function extractFloorFromDorm(dorm) {
+  const s = String(dorm || "").trim();
+  if (!s) return "";
+  const m = s.match(/(\d{3,4})$/);
+  if (!m) return "";
+  const digits = m[1];
+  const floor = digits.length === 4 ? digits.slice(0, 2) : digits.slice(0, 1);
+  return String(Number(floor) || "");
+}
+
+function formatDeadlineTime(minutes) {
+  const n = Number(minutes);
+  if (!Number.isInteger(n) || n < 1 || n > 120) return "";
+  const d = new Date(Date.now() + n * 60000);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+async function renderPublish() {
+  state.view = "publish";
+  try {
+    await refreshMe();
+  } catch (e) {
+    toast(e.message);
+  }
+  const buildingEnabled = state.me.building_status === "enabled";
+  const balanceCents = Math.round(Number(state.me.available_balance || 0) * 100);
+  let pendingIdemKey = idem();
+  let floorManuallyEdited = false;
+
+  setHeader("发布代取", `${state.me.building_name || "未绑定"} · 楼栋自动带出且不可改`);
   app.innerHTML = `<div class="card">
-    <p class="muted">可用余额 ¥${state.me.available_balance}。发布时冻结悬赏，确认收货后全额给代取方。</p>
-    <label>取餐点</label><input id="pickup_point" value="东门外卖柜" />
-    <label>取餐凭证（取餐码 / 货架号 / 外观特征）</label><input id="pickup_proof" placeholder="例如：美团取餐码 3821" />
-    <label>寝室号</label><input id="dorm_room" placeholder="408" />
-    <label>目标楼层</label><input id="target_floor" placeholder="4" />
-    <label>悬赏金额（1.00–20.00 元）</label><input id="reward_amount" value="2.00" />
-    <label>接单时限（分钟）</label><input id="limit" value="15" />
+    <p class="muted">可用余额 <b id="pubBalanceText">¥${esc(state.me.available_balance)}</b>。发布时冻结悬赏，确认收货后全额给代取方（0 抽成）。</p>
+    ${buildingEnabled ? "" : `<div class="warn-box">当前楼栋（${esc(state.me.building_name || "未开放")}）已停用，暂时无法发布新代取需求。</div>`}
+    <label for="pickup_point">取餐点</label>
+    <input id="pickup_point" value="东门外卖柜" maxlength="100" />
+    <p class="field-err" id="err_pickup_point"></p>
+
+    <label for="pickup_proof">取餐凭证（取餐码 / 货架号 / 外观特征）</label>
+    <div class="quick-chips" id="proofChips">
+      <button type="button" data-prefix="取餐码：">取餐码</button>
+      <button type="button" data-prefix="货架号：">货架号</button>
+      <button type="button" data-prefix="外观特征：">外观特征</button>
+    </div>
+    <input id="pickup_proof" placeholder="例如：取餐码：美团 3821" maxlength="200" />
+    <div class="row"><p class="field-err" id="err_pickup_proof"></p><span class="char-count" id="proofCount">0/200</span></div>
+
+    <label for="dorm_room">寝室号</label>
+    <input id="dorm_room" placeholder="例如：408" maxlength="50" />
+    <p class="field-err" id="err_dorm_room"></p>
+
+    <label for="target_floor">目标楼层（自动提取，可手动调整）</label>
+    <input id="target_floor" placeholder="例如：4" maxlength="20" />
+    <p class="field-err" id="err_target_floor"></p>
+
+    <label for="reward_amount">悬赏金额（1.00–20.00 元）</label>
+    <div class="quick-chips" id="rewardChips">
+      <button type="button" data-reward="1.50">¥1.50</button>
+      <button type="button" data-reward="2.00" class="active">¥2.00</button>
+      <button type="button" data-reward="3.00">¥3.00</button>
+      <button type="button" data-reward="5.00">¥5.00</button>
+    </div>
+    <input id="reward_amount" value="2.00" inputmode="decimal" />
+    <p class="field-err" id="err_reward_amount"></p>
+    <div class="warn-box hidden" id="balanceWarn"></div>
+
+    <label for="limit">接单时限（1–120 分钟）</label>
+    <div class="quick-chips" id="limitChips">
+      <button type="button" data-limit="10">10 分钟</button>
+      <button type="button" data-limit="15" class="active">15 分钟</button>
+      <button type="button" data-limit="20">20 分钟</button>
+      <button type="button" data-limit="30">30 分钟</button>
+    </div>
+    <input id="limit" value="15" inputmode="numeric" />
+    <p class="hint-text" id="deadlineHint"></p>
+    <p class="field-err" id="err_accept_time_limit_minutes"></p>
+
+    <div class="preview-box">
+      <p class="muted" style="margin:0 0 6px">本楼待接列表脱敏预览（他人可见）</p>
+      <div class="row">
+        <span class="money" id="pvReward">¥2.00</span>
+        <span class="tag" id="pvTime">15分00秒</span>
+      </div>
+      <p style="margin:6px 0 4px">送到 <b id="pvFloor">-</b> 层</p>
+      <p class="muted" style="margin:0">取餐凭证与完整寝室号接单前对其他同学隐藏</p>
+    </div>
+
     <div class="actions">
-      <button class="btn" id="pubBtn">支付并冻结悬赏</button>
+      <button class="btn" id="pubBtn" ${buildingEnabled ? "" : "disabled"}>支付并冻结悬赏</button>
       <button class="btn secondary" id="goWallet">余额不足？去充值</button>
     </div>
   </div>`;
+
+  const fieldInputMap = {
+    pickup_point: "pickup_point",
+    pickup_proof: "pickup_proof",
+    dorm_room: "dorm_room",
+    target_floor: "target_floor",
+    reward_amount: "reward_amount",
+    accept_time_limit_minutes: "limit",
+  };
+
+  function clearErrors() {
+    Object.entries(fieldInputMap).forEach(([field, id]) => {
+      const el = $(id);
+      const err = $("err_" + field);
+      if (el) el.classList.remove("input-error");
+      if (err) err.textContent = "";
+    });
+  }
+
+  function applyFieldErrors(fields) {
+    clearErrors();
+    let firstEl = null;
+    (fields || []).forEach(({ field, message }) => {
+      const inputId = fieldInputMap[field];
+      const inputEl = inputId ? $(inputId) : null;
+      const errEl = $("err_" + field);
+      if (inputEl) {
+        inputEl.classList.add("input-error");
+        if (!firstEl) firstEl = inputEl;
+      }
+      if (errEl) errEl.textContent = message;
+    });
+    if (firstEl) {
+      firstEl.focus();
+      firstEl.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }
+
+  function clearFieldError(field) {
+    const id = fieldInputMap[field];
+    const el = id ? $(id) : null;
+    const err = $("err_" + field);
+    if (el) el.classList.remove("input-error");
+    if (err) err.textContent = "";
+  }
+
+  function refreshChips(selector, attr, val) {
+    document.querySelectorAll(selector).forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset[attr] === String(val).trim());
+    });
+  }
+
+  function updatePreview() {
+    const proofLen = $("pickup_proof").value.length;
+    $("proofCount").textContent = `${proofLen}/200`;
+
+    const floorVal = $("target_floor").value.trim();
+    $("pvFloor").textContent = floorVal || "-";
+
+    const rewardRaw = $("reward_amount").value.trim();
+    const rewardValid = /^\d+(\.\d{1,2})?$/.test(rewardRaw);
+    const rewardNum = rewardValid ? Number(rewardRaw) : NaN;
+    const rewardCents = rewardValid ? Math.round(rewardNum * 100) : NaN;
+    $("pvReward").textContent = rewardValid ? `¥${rewardNum.toFixed(2)}` : "¥--";
+    refreshChips("#rewardChips button", "reward", rewardRaw);
+
+    const warn = $("balanceWarn");
+    const walletBtn = $("goWallet");
+    if (rewardValid && rewardCents >= 100 && rewardCents <= 2000 && rewardCents > balanceCents) {
+      const diff = ((rewardCents - balanceCents) / 100).toFixed(2);
+      warn.textContent = `可用余额不足（当前 ¥${state.me.available_balance}），还差 ¥${diff}，请先充值或调低悬赏。`;
+      warn.classList.remove("hidden");
+      walletBtn.className = "btn";
+    } else {
+      warn.classList.add("hidden");
+      walletBtn.className = "btn secondary";
+    }
+
+    const limitRaw = $("limit").value.trim();
+    refreshChips("#limitChips button", "limit", limitRaw);
+    const limitInt = /^\d+$/.test(limitRaw) ? Number(limitRaw) : NaN;
+    if (Number.isInteger(limitInt) && limitInt >= 1 && limitInt <= 120) {
+      const dl = formatDeadlineTime(limitInt);
+      $("pvTime").textContent = `${limitInt}分00秒`;
+      $("deadlineHint").textContent = `预计截止时间：${dl}（超时无人接单将自动关闭并原路退回悬赏）`;
+    } else {
+      $("pvTime").textContent = "--";
+      $("deadlineHint").textContent = "请输入 1 至 120 之间的整数分钟数";
+    }
+  }
+
+  function markDirty() {
+    pendingIdemKey = idem();
+    updatePreview();
+  }
+
+  Object.entries(fieldInputMap).forEach(([field, id]) => {
+    $(id).addEventListener("input", () => {
+      clearFieldError(field);
+      if (id === "dorm_room" && !floorManuallyEdited) {
+        const autoFloor = extractFloorFromDorm($("dorm_room").value);
+        if (autoFloor) {
+          $("target_floor").value = autoFloor;
+          clearFieldError("target_floor");
+        }
+      }
+      if (id === "target_floor") {
+        floorManuallyEdited = Boolean($("target_floor").value.trim());
+      }
+      markDirty();
+    });
+  });
+
+  document.querySelectorAll("#proofChips button").forEach((btn) => {
+    btn.onclick = () => {
+      const prefix = btn.dataset.prefix;
+      const cur = $("pickup_proof").value.trim();
+      const stripped = cur.replace(/^(取餐码|货架号|外观特征)：/, "");
+      $("pickup_proof").value = prefix + stripped;
+      clearFieldError("pickup_proof");
+      $("pickup_proof").focus();
+      markDirty();
+    };
+  });
+  document.querySelectorAll("#rewardChips button").forEach((btn) => {
+    btn.onclick = () => {
+      $("reward_amount").value = btn.dataset.reward;
+      clearFieldError("reward_amount");
+      markDirty();
+    };
+  });
+  document.querySelectorAll("#limitChips button").forEach((btn) => {
+    btn.onclick = () => {
+      $("limit").value = btn.dataset.limit;
+      clearFieldError("accept_time_limit_minutes");
+      markDirty();
+    };
+  });
+
   $("goWallet").onclick = () => { state.tab = "me"; renderWallet(); };
+  updatePreview();
+
   $("pubBtn").onclick = async () => {
+    if (!buildingEnabled) return;
+    const pickup_point = $("pickup_point").value.trim();
+    const pickup_proof = $("pickup_proof").value.trim();
+    const dorm_room = $("dorm_room").value.trim();
+    const target_floor = $("target_floor").value.trim();
+    const reward_amount = $("reward_amount").value.trim();
+    const limitRaw = $("limit").value.trim();
+
+    const localErrors = [];
+    if (!pickup_point) localErrors.push({ field: "pickup_point", message: "取餐点不能为空" });
+    if (!pickup_proof) localErrors.push({ field: "pickup_proof", message: "缺少取餐凭证，请填写取餐码、货架号或外观特征" });
+    if (!dorm_room) localErrors.push({ field: "dorm_room", message: "寝室号不能为空" });
+    if (!target_floor || (/^[+-]?\d+$/.test(target_floor) && Number(target_floor) <= 0)) {
+      localErrors.push({ field: "target_floor", message: "目标楼层须为正整数或有效楼层文本" });
+    }
+    const rewardValid = /^\d+(\.\d{1,2})?$/.test(reward_amount);
+    const rewardCents = rewardValid ? Math.round(Number(reward_amount) * 100) : -1;
+    if (!rewardValid || rewardCents < 100 || rewardCents > 2000) {
+      localErrors.push({ field: "reward_amount", message: "悬赏金额须在 1.00 至 20.00 元之间（最多两位小数）" });
+    }
+    if (!/^\d+$/.test(limitRaw) || Number(limitRaw) < 1 || Number(limitRaw) > 120) {
+      localErrors.push({ field: "accept_time_limit_minutes", message: "接单时限须为 1 至 120 分钟的整数" });
+    }
+    if (localErrors.length) {
+      applyFieldErrors(localErrors);
+      toast(localErrors[0].message);
+      return;
+    }
+
+    clearErrors();
+    const pubBtn = $("pubBtn");
+    pubBtn.disabled = true;
+    pubBtn.textContent = "提交冻结中...";
     try {
       const data = await api("/api/v1/orders", {
         method: "POST",
-        idem: true,
+        headers: { "Idempotency-Key": pendingIdemKey },
         body: JSON.stringify({
-          pickup_point: $("pickup_point").value,
-          pickup_proof: $("pickup_proof").value,
-          dorm_room: $("dorm_room").value,
-          target_floor: $("target_floor").value,
-          reward_amount: $("reward_amount").value,
-          accept_time_limit_minutes: Number($("limit").value),
+          pickup_point,
+          pickup_proof,
+          dorm_room,
+          target_floor,
+          reward_amount,
+          accept_time_limit_minutes: Number(limitRaw),
         }),
       });
+      pendingIdemKey = idem();
       toast("发布成功，已进入本楼待接池");
       await refreshMe();
       openOrder(data.order_id);
-    } catch (e) { toast(e.message); }
+    } catch (e) {
+      if (e.payload && e.payload.data && Array.isArray(e.payload.data.fields)) {
+        applyFieldErrors(e.payload.data.fields);
+      }
+      toast(e.message);
+      pubBtn.disabled = false;
+      pubBtn.textContent = "支付并冻结悬赏";
+    }
   };
 }
 

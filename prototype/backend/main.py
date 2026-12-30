@@ -8,8 +8,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
+import sqlite3
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
@@ -71,6 +73,8 @@ REWARD_MIN, REWARD_MAX = 100, 2000
 TIME_LIMIT_MIN, TIME_LIMIT_MAX = 1, 120
 RECHARGE_MAX = 20000
 WITHDRAW_MIN = 100
+PHONE_RE = re.compile(r"^[0-9-]{7,20}$")
+INT_STR_RE = re.compile(r"^[+-]?\d+$")
 
 
 @asynccontextmanager
@@ -158,19 +162,29 @@ def audit(actor_id: str | None, role: str | None, action: str, target: str | Non
     )
 
 
-def load_idempotency(user_id: str, action: str, key: str) -> dict | None:
+def hash_request_payload(payload: dict) -> str:
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def load_idempotency(user_id: str, action: str, key: str, req_hash: str | None = None) -> dict | None:
     row = query_one(
-        "SELECT response_json FROM idempotency_record WHERE user_id=? AND action=? AND idem_key=?",
+        "SELECT response_json, request_hash FROM idempotency_record WHERE user_id=? AND action=? AND idem_key=?",
         (user_id, action, key),
     )
-    return json.loads(row["response_json"]) if row else None
+    if not row:
+        return None
+    stored_hash = row["request_hash"]
+    if req_hash and stored_hash and stored_hash != req_hash:
+        raise ApiError(409, 30009, "幂等键冲突：相同 Idempotency-Key 不能用于不同请求参数")
+    return json.loads(row["response_json"])
 
 
-def save_idempotency(conn, user_id: str, action: str, key: str, payload: dict) -> None:
+def save_idempotency(conn, user_id: str, action: str, key: str, payload: dict, req_hash: str | None = None) -> None:
     conn.execute(
-        """INSERT INTO idempotency_record(record_id, user_id, action, idem_key, response_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)""",
-        (new_id("idem"), user_id, action, key, json.dumps(payload, ensure_ascii=False), iso()),
+        """INSERT INTO idempotency_record(record_id, user_id, action, idem_key, request_hash, response_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (new_id("idem"), user_id, action, key, req_hash, json.dumps(payload, ensure_ascii=False), iso()),
     )
 
 
@@ -527,6 +541,7 @@ def student_public(student: dict) -> dict:
         "campus_account": student["campus_account"],
         "phone_masked": mask_phone(student["phone"]),
         "verify_status": student["verify_status"],
+        "reject_remark": student.get("reject_remark"),
         "building_id": student["building_id"],
         "building_name": building["name"] if building else None,
         "building_status": building["status"] if building else None,
@@ -570,17 +585,37 @@ async def student_login(request: Request):
         if not verify_password(credential, student["password_hash"]):
             raise ApiError(401, 20002, "校园账号或密码错误")
         student = dict(student)
+        has_resubmit_fields = any(body.get(k) not in (None, "") for k in ("name", "phone", "claimed_building_id"))
+        if student["verify_status"] == "rejected" and (body.get("resubmit") or has_resubmit_fields):
+            new_name = (body.get("name") or student["name"]).strip()
+            new_phone = (body.get("phone") or student["phone"]).strip()
+            new_claimed = body.get("claimed_building_id") if body.get("claimed_building_id") not in (None, "") else student["claimed_building_id"]
+            if not new_name:
+                raise ApiError(422, 10001, "姓名不能为空")
+            if not PHONE_RE.match(new_phone):
+                raise ApiError(422, 10001, "联系电话格式须为 7 至 20 位数字或短横线")
+            execute(
+                """UPDATE student SET name=?, phone=?, claimed_building_id=?, building_id=NULL,
+                   binding_completed=0, verify_status='reviewing', reject_remark=NULL WHERE user_id=?""",
+                (new_name, new_phone, new_claimed, student["user_id"]),
+            )
+            audit(student["user_id"], "student", "resubmit_verify", new_claimed, request.url.path, new_name)
+            student = dict(query_one("SELECT * FROM student WHERE user_id=?", (student["user_id"],)))
     else:
         name = (body.get("name") or "").strip()
         phone = (body.get("phone") or "").strip()
         claimed = body.get("claimed_building_id")
         if not name or not phone:
             raise ApiError(422, 10001, "首次登录须填写姓名与联系电话")
+        if len(credential) < 6:
+            raise ApiError(422, 10001, "首次登记登录密码长度至少 6 位")
+        if not PHONE_RE.match(phone):
+            raise ApiError(422, 10001, "联系电话格式须为 7 至 20 位数字或短横线")
         uid = new_id("stu")
         execute(
             """INSERT INTO student(user_id, building_id, name, campus_account, password_hash, phone,
-               verify_status, available_balance_cents, claimed_building_id, binding_completed, created_at)
-               VALUES (?, NULL, ?, ?, ?, ?, 'reviewing', 0, ?, 0, ?)""",
+               verify_status, reject_remark, available_balance_cents, claimed_building_id, binding_completed, created_at)
+               VALUES (?, NULL, ?, ?, ?, ?, 'reviewing', NULL, 0, ?, 0, ?)""",
             (uid, name, account, hash_password(credential), phone, claimed, iso()),
         )
         student = dict(query_one("SELECT * FROM student WHERE user_id=?", (uid,)))
@@ -616,7 +651,10 @@ async def student_login(request: Request):
 async def bind_building(request: Request):
     student = current_student(request)
     body = await read_json(request)
-    building_id = body.get("building_id")
+    raw_building_id = body.get("building_id")
+    building_id = raw_building_id.strip() if isinstance(raw_building_id, str) else ""
+    if not building_id:
+        raise ApiError(422, 10001, "请选择要绑定的楼栋")
     if student["verify_status"] != "verified":
         raise ApiError(403, 20102, "账号尚未通过认证，不能绑定楼栋")
     if student["binding_completed"] and student["building_id"] and student["building_id"] != building_id:
@@ -630,6 +668,7 @@ async def bind_building(request: Request):
         "UPDATE student SET building_id=?, binding_completed=1 WHERE user_id=?",
         (building_id, student["user_id"]),
     )
+    audit(student["user_id"], "student", "bind_building", building_id, request.url.path, building["name"])
     return ok({
         "student_id": student["user_id"],
         "building_id": building_id,
@@ -684,28 +723,43 @@ def enabled_buildings(keyword: str | None = None):
 async def create_order(request: Request):
     student = current_student(request, new_trade=True)
     key = require_idempotency(request)
-    cached = load_idempotency(student["user_id"], "create_order", key)
-    if cached:
-        return cached
     body = await read_json(request)
     errors = []
-    pickup_point = (body.get("pickup_point") or "").strip()
-    pickup_proof = (body.get("pickup_proof") or "").strip()
-    dorm_room = (body.get("dorm_room") or "").strip()
-    target_floor = str(body.get("target_floor") or "").strip()
+    raw_point = body.get("pickup_point")
+    pickup_point = raw_point.strip() if isinstance(raw_point, str) else ""
+    raw_proof = body.get("pickup_proof")
+    pickup_proof = raw_proof.strip() if isinstance(raw_proof, str) else ""
+    raw_dorm = body.get("dorm_room")
+    dorm_room = raw_dorm.strip() if isinstance(raw_dorm, str) else ""
+    raw_floor = body.get("target_floor")
+    if isinstance(raw_floor, bool) or raw_floor is None or isinstance(raw_floor, float):
+        target_floor = ""
+        floor_invalid = raw_floor is not None
+    elif isinstance(raw_floor, int):
+        target_floor = str(raw_floor) if raw_floor >= 1 else ""
+        floor_invalid = raw_floor < 1
+    elif isinstance(raw_floor, str):
+        target_floor = raw_floor.strip()
+        floor_invalid = bool(INT_STR_RE.match(target_floor) and int(target_floor) <= 0)
+    else:
+        target_floor = ""
+        floor_invalid = True
+
     if not pickup_point:
         errors.append({"field": "pickup_point", "message": "取餐点不能为空"})
     elif len(pickup_point) > 100:
         errors.append({"field": "pickup_point", "message": "取餐点不能超过 100 字"})
     if not pickup_proof:
-        errors.append({"field": "pickup_proof", "message": "取餐凭证不能为空"})
+        errors.append({"field": "pickup_proof", "message": "缺少取餐凭证，请填写取餐码、货架号或外观特征"})
     elif len(pickup_proof) > 200:
         errors.append({"field": "pickup_proof", "message": "取餐凭证不能超过 200 字"})
     if not dorm_room:
         errors.append({"field": "dorm_room", "message": "寝室号不能为空"})
     elif len(dorm_room) > 50:
         errors.append({"field": "dorm_room", "message": "寝室号不能超过 50 字"})
-    if not target_floor:
+    if floor_invalid:
+        errors.append({"field": "target_floor", "message": "目标楼层须为正整数或有效楼层文本"})
+    elif not target_floor:
         errors.append({"field": "target_floor", "message": "目标楼层不能为空"})
     elif len(target_floor) > 20:
         errors.append({"field": "target_floor", "message": "目标楼层不能超过 20 字"})
@@ -715,14 +769,35 @@ async def create_order(request: Request):
         reward = -1
     if reward < REWARD_MIN or reward > REWARD_MAX:
         errors.append({"field": "reward_amount", "message": "悬赏金额须在 1.00 至 20.00 元之间"})
-    try:
-        limit = int(body.get("accept_time_limit_minutes"))
-    except (TypeError, ValueError):
+    raw_limit = body.get("accept_time_limit_minutes")
+    if isinstance(raw_limit, bool) or raw_limit is None or isinstance(raw_limit, float):
         limit = 0
-    if limit < TIME_LIMIT_MIN or limit > TIME_LIMIT_MAX:
-        errors.append({"field": "accept_time_limit_minutes", "message": "接单时限须为 1 至 120 分钟"})
+        limit_type_invalid = raw_limit is not None
+    elif isinstance(raw_limit, int):
+        limit = raw_limit
+        limit_type_invalid = False
+    elif isinstance(raw_limit, str) and INT_STR_RE.match(raw_limit.strip()):
+        limit = int(raw_limit.strip())
+        limit_type_invalid = False
+    else:
+        limit = 0
+        limit_type_invalid = raw_limit not in (None, "")
+    if limit_type_invalid or limit < TIME_LIMIT_MIN or limit > TIME_LIMIT_MAX:
+        errors.append({"field": "accept_time_limit_minutes", "message": "接单时限须为 1 至 120 分钟的整数"})
     if errors:
-        raise ApiError(422, 10001, "发布校验失败", {"fields": errors})
+        raise ApiError(422, 10001, f"发布校验失败：{errors[0]['message']}", {"fields": errors})
+
+    req_hash = hash_request_payload({
+        "pickup_point": pickup_point,
+        "pickup_proof": pickup_proof,
+        "dorm_room": dorm_room,
+        "target_floor": target_floor,
+        "reward_cents": reward,
+        "accept_time_limit_minutes": limit,
+    })
+    cached = load_idempotency(student["user_id"], "create_order", key, req_hash)
+    if cached:
+        return cached
     if student["available_balance_cents"] < reward:
         raise ApiError(422, 40001, "可用余额不足，请先充值")
 
@@ -730,36 +805,46 @@ async def create_order(request: Request):
     deadline = published + timedelta(minutes=limit)
     order_id = new_id("ord")
     building = building_of(student["building_id"])
-    with transaction() as conn:
-        fresh = conn.execute("SELECT * FROM student WHERE user_id=?", (student["user_id"],)).fetchone()
-        if fresh["available_balance_cents"] < reward:
-            raise ApiError(422, 40001, "可用余额不足，请先充值")
-        conn.execute(
-            "UPDATE student SET available_balance_cents = available_balance_cents - ? WHERE user_id=?",
-            (reward, student["user_id"]),
-        )
-        conn.execute(
-            """INSERT INTO take_order(order_id, publisher_id, taker_id, building_id, pickup_point, pickup_proof,
-               dorm_room, target_floor, reward_cents, accept_time_limit_minutes, published_at, accept_deadline,
-               status, escrow_status, delivery_photo_url, last_status_changed_at)
-               VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_accept', 'frozen', NULL, ?)""",
-            (order_id, student["user_id"], student["building_id"], pickup_point, pickup_proof, dorm_room,
-             target_floor, reward, limit, iso(published), iso(deadline), iso(published)),
-        )
-        add_flow(conn, student["user_id"], "freeze", reward, "success", order_id, remark="发布代取，悬赏冻结")
-        add_status_log(conn, order_id, None, "pending_accept", "student", student["user_id"], "发布成功，悬赏已冻结")
-        payload = ok({
-            "order_id": order_id,
-            "status": "pending_accept",
-            "building_id": student["building_id"],
-            "building_name": building["name"],
-            "reward_amount": cents_to_yuan(reward),
-            "escrow_status": "frozen",
-            "published_at": iso(published),
-            "accept_deadline": iso(deadline),
-            "remaining_seconds": remaining_seconds(iso(deadline)),
-        }, "发布成功，悬赏已冻结")
-        save_idempotency(conn, student["user_id"], "create_order", key, payload)
+    try:
+        with transaction() as conn:
+            cur = conn.execute(
+                """UPDATE student
+                   SET available_balance_cents = available_balance_cents - ?
+                   WHERE user_id = ?
+                     AND verify_status = 'verified'
+                     AND binding_completed = 1
+                     AND available_balance_cents >= ?""",
+                (reward, student["user_id"], reward),
+            )
+            if cur.rowcount != 1:
+                raise ApiError(422, 40001, "可用余额不足，请先充值")
+            conn.execute(
+                """INSERT INTO take_order(order_id, publisher_id, taker_id, building_id, pickup_point, pickup_proof,
+                   dorm_room, target_floor, reward_cents, accept_time_limit_minutes, published_at, accept_deadline,
+                   status, escrow_status, delivery_photo_url, last_status_changed_at)
+                   VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_accept', 'frozen', NULL, ?)""",
+                (order_id, student["user_id"], student["building_id"], pickup_point, pickup_proof, dorm_room,
+                 target_floor, reward, limit, iso(published), iso(deadline), iso(published)),
+            )
+            add_flow(conn, student["user_id"], "freeze", reward, "success", order_id, remark="发布代取，悬赏冻结")
+            add_status_log(conn, order_id, None, "pending_accept", "student", student["user_id"], "发布成功，悬赏已冻结")
+            payload = ok({
+                "order_id": order_id,
+                "status": "pending_accept",
+                "building_id": student["building_id"],
+                "building_name": building["name"],
+                "reward_amount": cents_to_yuan(reward),
+                "escrow_status": "frozen",
+                "published_at": iso(published),
+                "accept_deadline": iso(deadline),
+                "remaining_seconds": remaining_seconds(iso(deadline)),
+            }, "发布成功，悬赏已冻结")
+            save_idempotency(conn, student["user_id"], "create_order", key, payload, req_hash)
+    except sqlite3.IntegrityError:
+        cached = load_idempotency(student["user_id"], "create_order", key, req_hash)
+        if cached:
+            return cached
+        raise
     return payload
 
 
@@ -988,6 +1073,7 @@ async def accept_order(order_id: str, request: Request):
     cached = load_idempotency(student["user_id"], f"accept:{order_id}", key)
     if cached:
         return cached
+    expired_error: ApiError | None = None
     with transaction() as conn:
         row = conn.execute("SELECT * FROM take_order WHERE order_id=?", (order_id,)).fetchone()
         if not row:
@@ -1001,27 +1087,31 @@ async def accept_order(order_id: str, request: Request):
         order = close_if_expired(conn, order)
         if order["status"] != "pending_accept":
             if order["status"] == "closed":
-                raise ApiError(409, 30005, "订单已过接单时限并关闭")
-            raise ApiError(409, 30006, "该订单已被他人接走，请刷新列表")
-        ts = iso()
-        changed = conn.execute(
-            """UPDATE take_order SET status='accepted', taker_id=?, last_status_changed_at=?
-               WHERE order_id=? AND status='pending_accept' AND taker_id IS NULL AND accept_deadline>?""",
-            (student["user_id"], ts, order_id, ts),
-        ).rowcount
-        if changed != 1:
-            raise ApiError(409, 30006, "该订单已被他人接走，请刷新列表")
-        add_status_log(conn, order_id, "pending_accept", "accepted", "student", student["user_id"], "同楼同学接单")
-        notify(conn, order["publisher_id"], "order_accepted", "已有人接单",
-               f"订单 {order_id} 已有同楼同学接单，请留在寝室等待送达。", order_id)
-        order["taker_id"] = student["user_id"]
-        payload = ok({
-            "order_id": order_id,
-            "status": "accepted",
-            "accepted_at": ts,
-            "fulfillment": fulfillment_view(order, student),
-        }, "接单成功")
-        save_idempotency(conn, student["user_id"], f"accept:{order_id}", key, payload)
+                expired_error = ApiError(409, 30005, "订单已过接单时限并关闭")
+            else:
+                raise ApiError(409, 30006, "该订单已被他人接走，请刷新列表")
+        else:
+            ts = iso()
+            changed = conn.execute(
+                """UPDATE take_order SET status='accepted', taker_id=?, last_status_changed_at=?
+                   WHERE order_id=? AND status='pending_accept' AND taker_id IS NULL AND accept_deadline>?""",
+                (student["user_id"], ts, order_id, ts),
+            ).rowcount
+            if changed != 1:
+                raise ApiError(409, 30006, "该订单已被他人接走，请刷新列表")
+            add_status_log(conn, order_id, "pending_accept", "accepted", "student", student["user_id"], "同楼同学接单")
+            notify(conn, order["publisher_id"], "order_accepted", "已有人接单",
+                   f"订单 {order_id} 已有同楼同学接单，请留在寝室等待送达。", order_id)
+            order["taker_id"] = student["user_id"]
+            payload = ok({
+                "order_id": order_id,
+                "status": "accepted",
+                "accepted_at": ts,
+                "fulfillment": fulfillment_view(order, student),
+            }, "接单成功")
+            save_idempotency(conn, student["user_id"], f"accept:{order_id}", key, payload)
+    if expired_error is not None:
+        raise expired_error
     return payload
 
 
@@ -1949,7 +2039,7 @@ async def admin_verify_student(student_id: str, request: Request):
         if not building or building["status"] != "enabled":
             raise ApiError(422, 60001, "审核通过时必须核准启用中的白名单楼栋")
         execute(
-            """UPDATE student SET verify_status='verified', claimed_building_id=?, building_id=? WHERE user_id=?""",
+            """UPDATE student SET verify_status='verified', reject_remark=NULL, claimed_building_id=?, building_id=? WHERE user_id=?""",
             (building_id, building_id, student_id),
         )
         audit(admin["admin_id"], "admin", "verify_student", student_id, request.url.path, "approve")
@@ -1964,7 +2054,7 @@ async def admin_verify_student(student_id: str, request: Request):
         remark = (body.get("remark") or "").strip()
         if not remark:
             raise ApiError(422, 10010, "驳回时必须填写原因")
-        execute("UPDATE student SET verify_status='rejected' WHERE user_id=?", (student_id,))
+        execute("UPDATE student SET verify_status='rejected', reject_remark=? WHERE user_id=?", (remark, student_id))
         audit(admin["admin_id"], "admin", "verify_student", student_id, request.url.path, remark)
         return ok({"student_id": student_id, "verify_status": "rejected", "verified_at": ts}, "已驳回")
     raise ApiError(422, 10010, "审核结论须为 approve 或 reject")

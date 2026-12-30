@@ -115,6 +115,7 @@ CREATE TABLE IF NOT EXISTS student (
   password_hash TEXT NOT NULL,
   phone TEXT NOT NULL,
   verify_status TEXT NOT NULL CHECK (verify_status IN ('unverified', 'reviewing', 'verified', 'rejected')),
+  reject_remark TEXT,
   available_balance_cents INTEGER NOT NULL DEFAULT 0,
   claimed_building_id TEXT,
   binding_completed INTEGER NOT NULL DEFAULT 0,
@@ -230,6 +231,7 @@ CREATE TABLE IF NOT EXISTS idempotency_record (
   user_id TEXT NOT NULL,
   action TEXT NOT NULL,
   idem_key TEXT NOT NULL,
+  request_hash TEXT,
   response_json TEXT NOT NULL,
   created_at TEXT NOT NULL,
   UNIQUE(user_id, action, idem_key)
@@ -278,6 +280,12 @@ def init_schema() -> None:
     conn = connect()
     with _lock:
         conn.executescript(SCHEMA)
+        student_cols = {row["name"] for row in conn.execute("PRAGMA table_info(student)").fetchall()}
+        if "reject_remark" not in student_cols:
+            conn.execute("ALTER TABLE student ADD COLUMN reject_remark TEXT")
+        idem_cols = {row["name"] for row in conn.execute("PRAGMA table_info(idempotency_record)").fetchall()}
+        if "request_hash" not in idem_cols:
+            conn.execute("ALTER TABLE idempotency_record ADD COLUMN request_hash TEXT")
 
 
 def seed_if_empty() -> None:
@@ -301,6 +309,7 @@ def seed_if_empty() -> None:
             ("stu_li", "bld_py3", "李四", "20230002", "13800008002", "verified", 1000, 1),
             ("stu_wang", "bld_py5", "王五", "20230003", "13800008003", "verified", 2000, 1),
             ("stu_zhao", None, "赵六", "20230004", "13800008004", "reviewing", 0, 0),
+            ("stu_sun", "bld_py7", "孙七", "20230005", "13800008005", "verified", 1500, 0),
         ]
         for uid, bid, name, account, phone, status, balance, bound in students:
             conn.execute(
