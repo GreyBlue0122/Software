@@ -266,11 +266,25 @@ CREATE TABLE IF NOT EXISTS uploaded_file (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS async_task (
+  task_id TEXT PRIMARY KEY,
+  task_type TEXT NOT NULL CHECK (task_type IN ('refund_retry', 'settle_retry', 'notify_retry')),
+  biz_id TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'succeeded', 'failed')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_run_at TEXT NOT NULL,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_order_pool ON take_order(building_id, status, accept_deadline);
 CREATE INDEX IF NOT EXISTS idx_order_publisher ON take_order(publisher_id, published_at);
 CREATE INDEX IF NOT EXISTS idx_order_taker ON take_order(taker_id, published_at);
 CREATE INDEX IF NOT EXISTS idx_flow_owner ON fund_flow(owner_user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_notify_receiver ON notify_log(receiver_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_async_task_due ON async_task(status, next_run_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_flow_external_txn ON fund_flow(external_txn_no) WHERE external_txn_no IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_withdraw_external_no ON withdraw(external_no) WHERE external_no IS NOT NULL;
 """

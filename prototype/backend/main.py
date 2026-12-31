@@ -26,6 +26,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from common import (
     REQUEST_ID,
+    STATUS_LABEL,
     TERMINAL,
     TOKEN_TTL,
     ApiError,
@@ -75,6 +76,14 @@ RECHARGE_MAX = 20000
 WITHDRAW_MIN = 100
 PHONE_RE = re.compile(r"^[0-9-]{7,20}$")
 INT_STR_RE = re.compile(r"^[+-]?\d+$")
+VALID_ORDER_STATUSES = set(STATUS_LABEL.keys())
+VALID_STATUS_GROUPS = {"in_progress", "pending_confirmation", "history"}
+VALID_PERSPECTIVES = {"published", "accepted"}
+ASYNC_TASK_MAX_ATTEMPTS = 5
+
+
+class PaymentChannelError(Exception):
+    """Raised when an external payment/escrow channel times out or fails."""
 
 
 @asynccontextmanager
@@ -141,6 +150,21 @@ async def attach_request_id(request: Request, call_next):
 async def read_json(request: Request) -> dict:
     try:
         body = await request.json()
+    except Exception as exc:
+        raise ApiError(400, 10001, "请求体不是合法 JSON") from exc
+    if body is None:
+        return {}
+    if not isinstance(body, dict):
+        raise ApiError(400, 10001, "请求体必须是 JSON 对象")
+    return body
+
+
+async def read_optional_json(request: Request) -> dict:
+    raw = await request.body()
+    if not raw or not raw.strip():
+        return {}
+    try:
+        body = json.loads(raw.decode("utf-8"))
     except Exception as exc:
         raise ApiError(400, 10001, "请求体不是合法 JSON") from exc
     if body is None:
@@ -236,6 +260,26 @@ def ensure_new_trade(student: dict) -> None:
         raise ApiError(422, 60001, "当前楼栋未开放代取或已停用，不能新发布或新接单")
 
 
+def resolve_operator_masked(operator_type: str, operator_id: str | None, conn=None) -> str:
+    if operator_type == "system":
+        return "系统"
+    if operator_type == "admin":
+        if operator_id:
+            sql = "SELECT name FROM admin WHERE admin_id=?"
+            row = conn.execute(sql, (operator_id,)).fetchone() if conn is not None else query_one(sql, (operator_id,))
+            if row and row["name"]:
+                return row["name"]
+        return "平台管理员"
+    if operator_type == "student":
+        if operator_id:
+            sql = "SELECT name FROM student WHERE user_id=?"
+            row = conn.execute(sql, (operator_id,)).fetchone() if conn is not None else query_one(sql, (operator_id,))
+            if row and row["name"]:
+                return mask_name(row["name"])
+        return "同学"
+    return mask_name(operator_id or operator_type)
+
+
 def status_log_view(row) -> dict | None:
     if not row:
         return None
@@ -244,7 +288,7 @@ def status_log_view(row) -> dict | None:
         "from_status": row["from_status"],
         "to_status": row["to_status"],
         "operator_type": row["operator_type"],
-        "operator_masked": mask_name(row["operator_id"] or row["operator_type"]),
+        "operator_masked": resolve_operator_masked(row["operator_type"], row["operator_id"]),
         "created_at": row["created_at"],
         "remark": row["remark"],
         "delivery_photo_url": row["delivery_photo_url"],
@@ -299,22 +343,61 @@ def can_access_file(file_row: dict, role: str, actor_id: str) -> bool:
     return False
 
 
-def notify(conn, receiver_id: str, ntype: str, title: str, content: str, order_id: str | None = None) -> None:
+def _audit_in_tx(conn, actor_id: str | None, role: str | None, action: str, target: str | None,
+                 path: str, detail: str = "") -> None:
     conn.execute(
-        """INSERT INTO notify_log(notify_id, receiver_id, order_id, type, channel, title, content,
-           send_result, jump_path, is_read, created_at)
-           VALUES (?, ?, ?, ?, 'in_app', ?, ?, 'degraded', ?, 0, ?)""",
-        (
-            new_id("ntf"),
-            receiver_id,
-            order_id,
-            ntype,
-            title,
-            content,
-            f"/orders/{order_id}" if order_id else "/notifications",
-            iso(),
-        ),
+        """INSERT INTO audit_log(audit_id, actor_id, actor_role, action, target, path, detail, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (new_id("aud"), actor_id, role, action, target, path, detail, iso()),
     )
+
+
+class NotificationDispatcher:
+    """Notification dispatcher aligned with FR-16 / UC-16 subscribe-message + in-app fallback."""
+
+    def send_wechat_subscribe(self, receiver_id: str, ntype: str, title: str,
+                              content: str, jump_path: str) -> tuple[bool, str | None]:
+        return False, "未授权微信订阅消息，自动降级为站内信"
+
+    def dispatch(self, conn, receiver_id: str, ntype: str, title: str, content: str,
+                 order_id: str | None = None) -> dict:
+        jump_path = f"/orders/{order_id}" if order_id else "/notifications"
+        channel = "in_app"
+        send_result = "degraded"
+        reason: str | None = None
+        try:
+            ok_sent, fail_reason = self.send_wechat_subscribe(receiver_id, ntype, title, content, jump_path)
+            if ok_sent:
+                channel = "wechat_subscribe"
+                send_result = "success"
+            else:
+                reason = fail_reason or "微信订阅消息未送达，降级为站内信"
+        except Exception as exc:
+            reason = f"微信订阅消息异常，降级为站内信：{exc}"
+        notify_id = new_id("ntf")
+        ts = iso()
+        conn.execute(
+            """INSERT INTO notify_log(notify_id, receiver_id, order_id, type, channel, title, content,
+               send_result, jump_path, is_read, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)""",
+            (notify_id, receiver_id, order_id, ntype, channel, title, content, send_result, jump_path, ts),
+        )
+        if send_result != "success":
+            _audit_in_tx(conn, "system", "system", "notify_degraded", order_id or receiver_id,
+                         jump_path, reason or "degraded")
+        return {
+            "notify_id": notify_id,
+            "channel": channel,
+            "send_result": send_result,
+            "jump_path": jump_path,
+        }
+
+
+notification_dispatcher = NotificationDispatcher()
+
+
+def notify(conn, receiver_id: str, ntype: str, title: str, content: str, order_id: str | None = None) -> dict:
+    return notification_dispatcher.dispatch(conn, receiver_id, ntype, title, content, order_id)
 
 
 def add_status_log(conn, order_id: str, from_status: str | None, to_status: str, operator_type: str,
@@ -331,7 +414,7 @@ def add_status_log(conn, order_id: str, from_status: str | None, to_status: str,
         "from_status": from_status,
         "to_status": to_status,
         "operator_type": operator_type,
-        "operator_masked": mask_name(operator_id or operator_type),
+        "operator_masked": resolve_operator_masked(operator_type, operator_id, conn=conn),
         "created_at": ts,
         "remark": remark,
         "delivery_photo_url": photo,
@@ -373,54 +456,207 @@ def close_freeze_flow(conn, order_id: str) -> None:
     )
 
 
-def refund_publisher(conn, order: dict, remark: str) -> None:
-    conn.execute(
-        "UPDATE student SET available_balance_cents = available_balance_cents + ? WHERE user_id=?",
-        (order["reward_cents"], order["publisher_id"]),
-    )
-    add_flow(conn, order["publisher_id"], "refund", order["reward_cents"], "success", order["order_id"],
-             external=f"RF-{order['order_id']}", remark=remark)
-    close_freeze_flow(conn, order["order_id"])
-    conn.execute(
-        "UPDATE take_order SET escrow_status='refunded' WHERE order_id=?",
-        (order["order_id"],),
-    )
+class LocalEscrowAdapter:
+    """MVP local ledger adapter aligned with wallet-escrow-component.puml & ADR-004."""
+
+    def refund_order(self, conn, order: dict, remark: str) -> str:
+        order_id = order["order_id"]
+        ext_no = f"RF-{order_id}"
+        changed = conn.execute(
+            """UPDATE take_order SET escrow_status='refunded'
+               WHERE order_id=? AND escrow_status IN ('frozen', 'frozen_pending_arbitration')""",
+            (order_id,),
+        ).rowcount
+        if changed != 1:
+            return ext_no
+        conn.execute(
+            "UPDATE student SET available_balance_cents = available_balance_cents + ? WHERE user_id=?",
+            (order["reward_cents"], order["publisher_id"]),
+        )
+        add_flow(conn, order["publisher_id"], "refund", order["reward_cents"], "success", order_id,
+                 external=ext_no, remark=remark)
+        close_freeze_flow(conn, order_id)
+        return ext_no
+
+    def settle_order(self, conn, order: dict, remark: str) -> str:
+        if not order["taker_id"]:
+            raise ApiError(409, 30001, "订单没有接单人，无法结算")
+        order_id = order["order_id"]
+        ext_no = f"ST-{order_id}"
+        changed = conn.execute(
+            """UPDATE take_order SET escrow_status='settled'
+               WHERE order_id=? AND escrow_status IN ('frozen', 'frozen_pending_arbitration')""",
+            (order_id,),
+        ).rowcount
+        if changed != 1:
+            return ext_no
+        conn.execute(
+            "UPDATE student SET available_balance_cents = available_balance_cents + ? WHERE user_id=?",
+            (order["reward_cents"], order["taker_id"]),
+        )
+        add_flow(conn, order["taker_id"], "unfreeze", order["reward_cents"], "success", order_id,
+                 external=ext_no, remark=remark)
+        close_freeze_flow(conn, order_id)
+        return ext_no
 
 
-def settle_to_taker(conn, order: dict, remark: str) -> None:
-    if not order["taker_id"]:
-        raise ApiError(409, 30001, "订单没有接单人，无法结算")
-    conn.execute(
-        "UPDATE student SET available_balance_cents = available_balance_cents + ? WHERE user_id=?",
-        (order["reward_cents"], order["taker_id"]),
-    )
-    add_flow(conn, order["taker_id"], "unfreeze", order["reward_cents"], "success", order["order_id"],
-             external=f"ST-{order['order_id']}", remark=remark)
-    close_freeze_flow(conn, order["order_id"])
-    conn.execute(
-        "UPDATE take_order SET escrow_status='settled' WHERE order_id=?",
-        (order["order_id"],),
-    )
+escrow_adapter = LocalEscrowAdapter()
 
 
-def close_timeout_order(conn, order: dict) -> None:
+def refund_publisher(conn, order: dict, remark: str) -> str:
+    return escrow_adapter.refund_order(conn, order, remark)
+
+
+def settle_to_taker(conn, order: dict, remark: str) -> str:
+    return escrow_adapter.settle_order(conn, order, remark)
+
+
+def enqueue_async_task(conn, task_type: str, biz_id: str, payload: dict, last_error: str | None = None) -> str:
+    task_id = new_id("task")
+    ts = iso()
+    conn.execute(
+        """INSERT INTO async_task(task_id, task_type, biz_id, payload_json, status, attempts,
+           next_run_at, last_error, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)""",
+        (task_id, task_type, biz_id, json.dumps(payload, ensure_ascii=False), ts, last_error, ts, ts),
+    )
+    return task_id
+
+
+def process_async_tasks() -> dict:
+    due_rows = query(
+        "SELECT * FROM async_task WHERE status='pending' AND next_run_at<=? ORDER BY created_at ASC, rowid ASC",
+        (iso(),),
+    )
+    succeeded = 0
+    failed = 0
+    retried = 0
+    for task_row in due_rows:
+        task = dict(task_row)
+        task_id = task["task_id"]
+        payload = json.loads(task["payload_json"] or "{}")
+        attempts = int(task["attempts"]) + 1
+        ts = iso()
+        try:
+            with transaction() as conn:
+                current_task = conn.execute(
+                    "SELECT * FROM async_task WHERE task_id=? AND status='pending'",
+                    (task_id,),
+                ).fetchone()
+                if not current_task:
+                    continue
+                order_row = conn.execute("SELECT * FROM take_order WHERE order_id=?", (task["biz_id"],)).fetchone()
+                if task["task_type"] == "refund_retry":
+                    if order_row:
+                        order = dict(order_row)
+                        if order["status"] in {"withdrawn", "closed"} and order["escrow_status"] == "frozen":
+                            escrow_adapter.refund_order(conn, order, payload.get("remark") or "异步重试退款")
+                elif task["task_type"] == "settle_retry":
+                    if order_row:
+                        order = dict(order_row)
+                        if order["status"] == "delivered" and order["escrow_status"] == "frozen":
+                            escrow_adapter.settle_order(conn, order, payload.get("remark") or "异步重试解冻结算")
+                            changed = conn.execute(
+                                """UPDATE take_order SET status='completed', last_status_changed_at=?
+                                   WHERE order_id=? AND status='delivered'""",
+                                (ts, order["order_id"]),
+                            ).rowcount
+                            if changed == 1:
+                                add_status_log(
+                                    conn, order["order_id"], "delivered", "completed",
+                                    "system", None, "结算重试成功，订单自动完成",
+                                )
+                                notify(
+                                    conn, order["taker_id"], "delivered", "报酬已到账",
+                                    f"订单 {order['order_id']} 结算已完成，报酬 {cents_to_yuan(order['reward_cents'])} 元已到账。",
+                                    order["order_id"],
+                                )
+                conn.execute(
+                    """UPDATE async_task SET status='succeeded', attempts=?, last_error=NULL, updated_at=?
+                       WHERE task_id=?""",
+                    (attempts, ts, task_id),
+                )
+            succeeded += 1
+        except PaymentChannelError as exc:
+            new_status = "failed" if attempts >= ASYNC_TASK_MAX_ATTEMPTS else "pending"
+            next_run = iso(now() + timedelta(seconds=min(300, 5 * attempts)))
+            with transaction() as conn:
+                conn.execute(
+                    """UPDATE async_task SET status=?, attempts=?, next_run_at=?, last_error=?, updated_at=?
+                       WHERE task_id=?""",
+                    (new_status, attempts, next_run, str(exc), iso(), task_id),
+                )
+                _audit_in_tx(conn, "system", "system", f"{task['task_type']}_error", task["biz_id"],
+                             f"/internal/tasks/{task_id}", str(exc))
+            if new_status == "failed":
+                failed += 1
+            else:
+                retried += 1
+    return {"succeeded": succeeded, "retried": retried, "failed": failed}
+
+
+def close_timeout_order(conn, order: dict) -> bool:
     ts = iso()
     changed = conn.execute(
-        """UPDATE take_order SET status='closed', last_status_changed_at=? WHERE order_id=? AND status='pending_accept'""",
-        (ts, order["order_id"]),
+        """UPDATE take_order SET status='closed', last_status_changed_at=?
+           WHERE order_id=? AND status='pending_accept' AND accept_deadline<=?""",
+        (ts, order["order_id"], ts),
     ).rowcount
     if changed != 1:
-        return
+        return False
     add_status_log(conn, order["order_id"], "pending_accept", "closed", "system", None, "接单时限到期，系统关闭")
-    refund_publisher(conn, order, "超时关闭，悬赏原路退回")
+    try:
+        refund_publisher(conn, order, "超时关闭，悬赏原路退回")
+    except PaymentChannelError as exc:
+        enqueue_async_task(
+            conn, "refund_retry", order["order_id"],
+            {"order_id": order["order_id"], "remark": "超时关闭，异步重试退回悬赏"},
+            last_error=str(exc),
+        )
+        _audit_in_tx(
+            conn, "system", "system", "refund_reconcile_diff", order["order_id"],
+            "/internal/timeout", f"超时退款通道失败已入重试队列：{exc}",
+        )
     notify(
         conn,
         order["publisher_id"],
         "timeout_closed",
         "暂无人接单，请下楼自取",
-        f"订单 {order['order_id']} 在接单时限内无人接单，已关闭，悬赏已退回。请下楼自取。",
+        f"订单 {order['order_id']} 在接单时限内无人接单，已关闭，悬赏已原路退回。请下楼自取。",
         order["order_id"],
     )
+    return True
+
+
+def expire_due_orders(order_id: str | None = None, user_id: str | None = None,
+                      building_id: str | None = None) -> dict:
+    clauses = ["status='pending_accept'", "accept_deadline<=?"]
+    params: list[Any] = [iso()]
+    if order_id:
+        clauses.append("order_id=?")
+        params.append(order_id)
+    if user_id:
+        clauses.append("(publisher_id=? OR taker_id=?)")
+        params.extend([user_id, user_id])
+    if building_id:
+        clauses.append("building_id=?")
+        params.append(building_id)
+    sql = f"SELECT * FROM take_order WHERE {' AND '.join(clauses)} ORDER BY accept_deadline ASC"
+    due_rows = query(sql, params)
+    closed_ids: list[str] = []
+    for row in due_rows:
+        oid = row["order_id"]
+        try:
+            with transaction() as conn:
+                fresh = conn.execute("SELECT * FROM take_order WHERE order_id=?", (oid,)).fetchone()
+                if fresh and close_timeout_order(conn, dict(fresh)):
+                    closed_ids.append(oid)
+        except Exception as exc:
+            try:
+                audit("system", "system", "timeout_close_error", oid, "/internal/timeout", str(exc))
+            except Exception:
+                pass
+    return {"closed_count": len(closed_ids), "closed_order_ids": closed_ids}
 
 
 def frozen_amounts(user_id: str) -> dict:
@@ -852,28 +1088,46 @@ async def create_order(request: Request):
 def my_orders(request: Request, perspective: str = "published", status_group_q: str | None = Query(None, alias="status_group"),
               status: str | None = None, page: int = 1, page_size: int = 20):
     student = current_student(request, bound=True)
+    if perspective not in VALID_PERSPECTIVES:
+        raise ApiError(422, 10001, "perspective 须为 published 或 accepted")
+    if status_group_q is not None and status_group_q not in VALID_STATUS_GROUPS:
+        raise ApiError(422, 10001, "status_group 取值非法")
+    if status is not None and status not in VALID_ORDER_STATUSES:
+        raise ApiError(422, 10001, "status 取值非法")
+    expire_due_orders(user_id=student["user_id"], building_id=student["building_id"])
     if perspective == "accepted":
-        rows = query("SELECT * FROM take_order WHERE taker_id=? ORDER BY published_at DESC", (student["user_id"],))
+        rows = query(
+            """SELECT * FROM take_order WHERE taker_id=? AND building_id=?
+               ORDER BY last_status_changed_at DESC, published_at DESC, rowid DESC""",
+            (student["user_id"], student["building_id"]),
+        )
     else:
-        rows = query("SELECT * FROM take_order WHERE publisher_id=? ORDER BY published_at DESC", (student["user_id"],))
-    items = [order_summary(dict(r)) for r in rows]
+        rows = query(
+            """SELECT * FROM take_order WHERE publisher_id=? AND building_id=?
+               ORDER BY last_status_changed_at DESC, published_at DESC, rowid DESC""",
+            (student["user_id"], student["building_id"]),
+        )
+    all_items = [order_summary(dict(r)) for r in rows]
+    group_counts = {"in_progress": 0, "pending_confirmation": 0, "history": 0}
+    for item in all_items:
+        grp = item["status_group"]
+        if grp in group_counts:
+            group_counts[grp] += 1
     if status:
-        items = [i for i in items if i["status"] == status]
+        items = [i for i in all_items if i["status"] == status]
     elif status_group_q:
-        items = [i for i in items if i["status_group"] == status_group_q]
-    return ok(paginate(items, page, page_size))
+        items = [i for i in all_items if i["status_group"] == status_group_q]
+    else:
+        items = all_items
+    data = paginate(items, page, page_size)
+    data.update({"group_counts": group_counts, "server_time": iso()})
+    return ok(data)
 
 
 @app.get("/api/v1/orders/pool")
 def order_pool(request: Request, sort: str = "remaining_time_asc", page: int = 1, page_size: int = 20):
     student = current_student(request, new_trade=True)
-    with transaction() as conn:
-        expired = conn.execute(
-            "SELECT * FROM take_order WHERE status='pending_accept' AND accept_deadline<=?",
-            (iso(),),
-        ).fetchall()
-        for row in expired:
-            close_timeout_order(conn, dict(row))
+    expire_due_orders(building_id=student["building_id"])
     rows = query(
         """SELECT * FROM take_order WHERE building_id=? AND status='pending_accept' AND accept_deadline>?""",
         (student["building_id"], iso()),
@@ -905,6 +1159,7 @@ def order_pool(request: Request, sort: str = "remaining_time_asc", page: int = 1
 @app.get("/api/v1/orders/{order_id}/preview")
 def order_preview(order_id: str, request: Request):
     student = current_student(request, new_trade=True)
+    expire_due_orders(order_id=order_id)
     order = get_order(order_id)
     if order["building_id"] != student["building_id"]:
         audit(student["user_id"], "student", "cross_building_preview", order_id, request.url.path)
@@ -928,19 +1183,30 @@ def order_preview(order_id: str, request: Request):
 @app.get("/api/v1/orders/{order_id}")
 def order_detail(order_id: str, request: Request):
     student = current_student(request, bound=True)
+    expire_due_orders(order_id=order_id)
     order = get_order(order_id)
     if order["building_id"] != student["building_id"]:
         audit(student["user_id"], "student", "cross_building_detail", order_id, request.url.path)
         raise ApiError(403, 20110, "无权查看其他楼栋订单")
-    logs = query("SELECT * FROM status_log WHERE order_id=? ORDER BY created_at ASC", (order_id,))
+    logs = query("SELECT * FROM status_log WHERE order_id=? ORDER BY created_at ASC, rowid ASC", (order_id,))
     appeal = query_one("SELECT * FROM appeal WHERE order_id=?", (order_id,))
     building = building_of(order["building_id"])
     related = student["user_id"] in {order["publisher_id"], order["taker_id"]}
+    if not related:
+        audit(student["user_id"], "student", "peer_detail_masked", order_id, request.url.path)
+    fund_summary = settlement_status(order["escrow_status"], order["status"]) or {
+        "frozen": "已冻结",
+        "frozen_pending_arbitration": "冻结待裁定",
+        "settled": "已解冻结算",
+        "refunded": "已原路退回",
+    }.get(order["escrow_status"], order["escrow_status"])
     return ok({
         "order_id": order["order_id"],
         "building_id": order["building_id"],
         "building_name": building["name"],
         "status": order["status"],
+        "status_group": status_group(order["status"]),
+        "last_status_changed_at": order["last_status_changed_at"],
         "reward_amount": cents_to_yuan(order["reward_cents"]),
         "published_at": order["published_at"],
         "accept_time_limit_minutes": order["accept_time_limit_minutes"],
@@ -948,9 +1214,10 @@ def order_detail(order_id: str, request: Request):
         "remaining_seconds": remaining_seconds(order["accept_deadline"]) if order["status"] == "pending_accept" else None,
         "escrow_status": order["escrow_status"],
         "settlement_status": settlement_status(order["escrow_status"], order["status"]),
+        "fund_status_summary": fund_summary,
         "readonly": order["status"] in TERMINAL,
         "role": "publisher" if student["user_id"] == order["publisher_id"] else ("taker" if student["user_id"] == order["taker_id"] else "peer"),
-        "fulfillment": fulfillment_view(order, student) if related or True else None,
+        "fulfillment": fulfillment_view(order, student),
         "delivery_photo_url": order["delivery_photo_url"] if related else None,
         "status_timeline": [
             {
@@ -958,7 +1225,7 @@ def order_detail(order_id: str, request: Request):
                 "from_status": r["from_status"],
                 "to_status": r["to_status"],
                 "operator_type": r["operator_type"],
-                "operator_masked": mask_name(r["operator_id"] or r["operator_type"]),
+                "operator_masked": resolve_operator_masked(r["operator_type"], r["operator_id"]),
                 "created_at": r["created_at"],
                 "remark": r["remark"],
                 "delivery_photo_url": r["delivery_photo_url"] if related else None,
@@ -971,6 +1238,7 @@ def order_detail(order_id: str, request: Request):
             "resolution": appeal["resolution"],
             "resolved_at": appeal["resolved_at"],
         },
+        "server_time": iso(),
     })
 
 
@@ -978,40 +1246,101 @@ def order_detail(order_id: str, request: Request):
 async def withdraw_order(order_id: str, request: Request):
     student = current_student(request, bound=True)
     key = require_idempotency(request)
-    cached = load_idempotency(student["user_id"], f"withdraw:{order_id}", key)
+    body = await read_optional_json(request)
+    raw_reason = body.get("reason")
+    if raw_reason is None:
+        reason = ""
+    elif not isinstance(raw_reason, str):
+        raise ApiError(422, 10001, "撤回原因须为字符串")
+    else:
+        reason = raw_reason.strip()
+        if len(reason) > 500:
+            raise ApiError(422, 10001, "撤回原因不能超过 500 字")
+    req_hash = hash_request_payload({"order_id": order_id, "reason": reason})
+    cached = load_idempotency(student["user_id"], f"withdraw:{order_id}", key, req_hash)
     if cached:
         return cached
-    body = {}
+    expired_error: ApiError | None = None
     try:
-        body = await read_json(request)
-    except Exception:
-        body = {}
-    with transaction() as conn:
-        order = dict(conn.execute("SELECT * FROM take_order WHERE order_id=?", (order_id,)).fetchone() or {})
-        if not order:
-            raise ApiError(404, 10100, "订单不存在")
-        if order["publisher_id"] != student["user_id"]:
-            audit(student["user_id"], "student", "withdraw_not_owner", order_id, request.url.path)
-            raise ApiError(403, 20111, "只有发布人可以撤回需求")
-        order = close_if_expired(conn, order)
-        if order["status"] != "pending_accept":
-            raise ApiError(409, 30003, "仅待接单状态可撤回，悬赏继续冻结")
-        ts = iso()
-        conn.execute(
-            "UPDATE take_order SET status='withdrawn', last_status_changed_at=? WHERE order_id=?",
-            (ts, order_id),
-        )
-        add_status_log(conn, order_id, "pending_accept", "withdrawn", "student", student["user_id"], body.get("reason") or "发布人撤回")
-        refund_publisher(conn, order, "发布人撤回，悬赏原路退回")
-        payload = ok({
-            "order_id": order_id,
-            "status": "withdrawn",
-            "refund_status": "refunded",
-            "refund_amount": cents_to_yuan(order["reward_cents"]),
-            "external_refund_no": f"RF-{order_id}",
-            "updated_at": ts,
-        }, "需求已撤回，悬赏已原路退回")
-        save_idempotency(conn, student["user_id"], f"withdraw:{order_id}", key, payload)
+        with transaction() as conn:
+            row = conn.execute("SELECT * FROM take_order WHERE order_id=?", (order_id,)).fetchone()
+            if not row:
+                raise ApiError(404, 10100, "订单不存在")
+            order = dict(row)
+            if order["building_id"] != student["building_id"]:
+                _audit_in_tx(conn, student["user_id"], "student", "cross_building_withdraw", order_id, request.url.path)
+                audit_error = ApiError(403, 20110, "无权操作其他楼栋订单")
+                expired_error = audit_error
+            elif order["publisher_id"] != student["user_id"]:
+                _audit_in_tx(conn, student["user_id"], "student", "withdraw_not_owner", order_id, request.url.path)
+                expired_error = ApiError(403, 20111, "只有发布人可以撤回需求")
+            else:
+                was_pending = order["status"] == "pending_accept"
+                order = close_if_expired(conn, order)
+                if order["status"] != "pending_accept":
+                    if order["status"] == "closed":
+                        if was_pending:
+                            expired_error = ApiError(409, 30005, "订单已过接单时限并关闭，悬赏已原路退回")
+                        else:
+                            raise ApiError(409, 30003, "订单已关闭，不可撤回")
+                    elif order["status"] == "withdrawn":
+                        raise ApiError(409, 30003, "订单已撤回，悬赏已原路退回")
+                    elif order["status"] == "completed":
+                        raise ApiError(409, 30003, "订单已完成，不可撤回")
+                    else:
+                        raise ApiError(409, 30003, "订单已被接单或正在履约中，不可撤回，悬赏保持冻结")
+                else:
+                    ts = iso()
+                    changed = conn.execute(
+                        """UPDATE take_order SET status='withdrawn', last_status_changed_at=?
+                           WHERE order_id=? AND publisher_id=? AND status='pending_accept' AND accept_deadline>?""",
+                        (ts, order_id, student["user_id"], ts),
+                    ).rowcount
+                    if changed != 1:
+                        order = close_if_expired(conn, order)
+                        if order["status"] == "closed":
+                            expired_error = ApiError(409, 30005, "订单已过接单时限并关闭，悬赏已原路退回")
+                        else:
+                            raise ApiError(409, 30003, "订单已被接单或状态已变化，不可撤回，悬赏保持冻结")
+                    else:
+                        add_status_log(
+                            conn, order_id, "pending_accept", "withdrawn", "student",
+                            student["user_id"], reason or "发布人撤回",
+                        )
+                        refund_status = "refunded"
+                        external_refund_no: str | None = None
+                        msg = "需求已撤回，悬赏已原路退回"
+                        try:
+                            external_refund_no = refund_publisher(conn, order, "发布人撤回，悬赏原路退回")
+                        except PaymentChannelError as exc:
+                            refund_status = "processing"
+                            external_refund_no = None
+                            msg = "需求已撤回，悬赏将原路退回"
+                            enqueue_async_task(
+                                conn, "refund_retry", order_id,
+                                {"order_id": order_id, "remark": "撤回订单，异步重试退回悬赏"},
+                                last_error=str(exc),
+                            )
+                            _audit_in_tx(
+                                conn, "system", "system", "refund_reconcile_diff", order_id,
+                                request.url.path, f"撤回退款通道失败已入重试队列：{exc}",
+                            )
+                        payload = ok({
+                            "order_id": order_id,
+                            "status": "withdrawn",
+                            "refund_status": refund_status,
+                            "refund_amount": cents_to_yuan(order["reward_cents"]),
+                            "external_refund_no": external_refund_no,
+                            "updated_at": ts,
+                        }, msg)
+                        save_idempotency(conn, student["user_id"], f"withdraw:{order_id}", key, payload, req_hash)
+    except sqlite3.IntegrityError:
+        cached = load_idempotency(student["user_id"], f"withdraw:{order_id}", key, req_hash)
+        if cached:
+            return cached
+        raise
+    if expired_error is not None:
+        raise expired_error
     return payload
 
 
@@ -1019,47 +1348,92 @@ async def withdraw_order(order_id: str, request: Request):
 async def confirm_receipt(order_id: str, request: Request):
     student = current_student(request, bound=True)
     key = require_idempotency(request)
-    cached = load_idempotency(student["user_id"], f"confirm:{order_id}", key)
+    await read_optional_json(request)
+    req_hash = hash_request_payload({"order_id": order_id})
+    cached = load_idempotency(student["user_id"], f"confirm:{order_id}", key, req_hash)
     if cached:
         return cached
-    with transaction() as conn:
-        row = conn.execute("SELECT * FROM take_order WHERE order_id=?", (order_id,)).fetchone()
-        if not row:
-            raise ApiError(404, 10100, "订单不存在")
-        order = dict(row)
-        if order["publisher_id"] != student["user_id"]:
-            raise ApiError(403, 20111, "只有发布人可以确认收货")
-        if order["status"] == "completed" and order["escrow_status"] == "settled":
-            payload = ok({
-                "order_id": order_id,
-                "status": "completed",
-                "settlement_amount": cents_to_yuan(order["reward_cents"]),
-                "fund_status": "settled",
-                "external_settlement_no": f"ST-{order_id}",
-                "completed_at": order["last_status_changed_at"],
-            }, "订单已确认收货")
-            save_idempotency(conn, student["user_id"], f"confirm:{order_id}", key, payload)
-            return payload
-        if order["status"] != "delivered":
-            raise ApiError(409, 30004, "仅已送达且未确认的订单可以确认收货")
-        ts = iso()
-        conn.execute(
-            "UPDATE take_order SET status='completed', last_status_changed_at=? WHERE order_id=?",
-            (ts, order_id),
-        )
-        add_status_log(conn, order_id, "delivered", "completed", "student", student["user_id"], "发布人确认收货")
-        settle_to_taker(conn, order, "确认收货，悬赏解冻结算给代取方")
-        notify(conn, order["taker_id"], "delivered", "报酬已到账",
-               f"订单 {order_id} 已确认收货，报酬 {cents_to_yuan(order['reward_cents'])} 元已到账。", order_id)
-        payload = ok({
-            "order_id": order_id,
-            "status": "completed",
-            "settlement_amount": cents_to_yuan(order["reward_cents"]),
-            "fund_status": "settled",
-            "external_settlement_no": f"ST-{order_id}",
-            "completed_at": ts,
-        }, "确认收货成功，报酬已解冻入账")
-        save_idempotency(conn, student["user_id"], f"confirm:{order_id}", key, payload)
+    auth_error: ApiError | None = None
+    channel_error: str | None = None
+    notify_payload: tuple[str, int] | None = None
+    try:
+        with transaction() as conn:
+            row = conn.execute("SELECT * FROM take_order WHERE order_id=?", (order_id,)).fetchone()
+            if not row:
+                raise ApiError(404, 10100, "订单不存在")
+            order = dict(row)
+            if order["building_id"] != student["building_id"]:
+                _audit_in_tx(conn, student["user_id"], "student", "cross_building_confirm", order_id, request.url.path)
+                auth_error = ApiError(403, 20110, "无权操作其他楼栋订单")
+            elif order["publisher_id"] != student["user_id"]:
+                _audit_in_tx(conn, student["user_id"], "student", "confirm_not_owner", order_id, request.url.path)
+                auth_error = ApiError(403, 20111, "只有发布人可以确认收货")
+            elif order["status"] == "completed" and order["escrow_status"] == "settled":
+                payload = ok({
+                    "order_id": order_id,
+                    "status": "completed",
+                    "settlement_amount": cents_to_yuan(order["reward_cents"]),
+                    "fund_status": "settled",
+                    "external_settlement_no": f"ST-{order_id}",
+                    "completed_at": order["last_status_changed_at"],
+                }, "订单已确认收货")
+                save_idempotency(conn, student["user_id"], f"confirm:{order_id}", key, payload, req_hash)
+            elif order["status"] == "completed" and order["escrow_status"] == "refunded":
+                raise ApiError(409, 30004, "该订单已按申诉裁定退回悬赏并结案，无法再次确认收货")
+            elif order["status"] != "delivered":
+                raise ApiError(409, 30004, "仅已送达且未确认的订单可以确认收货")
+            else:
+                ts = iso()
+                try:
+                    ext_no = settle_to_taker(conn, order, "确认收货，悬赏解冻结算给代取方")
+                except PaymentChannelError as exc:
+                    channel_error = str(exc)
+                    raise
+                changed = conn.execute(
+                    """UPDATE take_order SET status='completed', last_status_changed_at=?
+                       WHERE order_id=? AND publisher_id=? AND status='delivered'""",
+                    (ts, order_id, student["user_id"]),
+                ).rowcount
+                if changed != 1:
+                    raise ApiError(409, 30004, "订单状态已变化，请刷新后重试")
+                add_status_log(conn, order_id, "delivered", "completed", "student", student["user_id"], "发布人确认收货")
+                payload = ok({
+                    "order_id": order_id,
+                    "status": "completed",
+                    "settlement_amount": cents_to_yuan(order["reward_cents"]),
+                    "fund_status": "settled",
+                    "external_settlement_no": ext_no,
+                    "completed_at": ts,
+                }, "确认收货成功，报酬已解冻入账")
+                save_idempotency(conn, student["user_id"], f"confirm:{order_id}", key, payload, req_hash)
+                notify_payload = (order["taker_id"], order["reward_cents"])
+    except PaymentChannelError:
+        with transaction() as conn:
+            enqueue_async_task(
+                conn, "settle_retry", order_id,
+                {"order_id": order_id, "remark": "确认收货结算通道失败，异步重试"},
+                last_error=channel_error,
+            )
+            _audit_in_tx(
+                conn, "system", "system", "settle_reconcile_diff", order_id,
+                request.url.path, f"确认收货结算通道失败已入重试队列：{channel_error}",
+            )
+        raise ApiError(503, 90002, "结算暂未完成，请稍后重试")
+    except sqlite3.IntegrityError:
+        cached = load_idempotency(student["user_id"], f"confirm:{order_id}", key, req_hash)
+        if cached:
+            return cached
+        raise
+    if auth_error is not None:
+        raise auth_error
+    if notify_payload is not None:
+        taker_id, reward_cents = notify_payload
+        with transaction() as conn:
+            notify(
+                conn, taker_id, "delivered", "报酬已到账",
+                f"订单 {order_id} 已确认收货，报酬 {cents_to_yuan(reward_cents)} 元已全额到账（0 抽成）。",
+                order_id,
+            )
     return payload
 
 
@@ -1102,6 +1476,8 @@ async def accept_order(order_id: str, request: Request):
             add_status_log(conn, order_id, "pending_accept", "accepted", "student", student["user_id"], "同楼同学接单")
             notify(conn, order["publisher_id"], "order_accepted", "已有人接单",
                    f"订单 {order_id} 已有同楼同学接单，请留在寝室等待送达。", order_id)
+            notify(conn, student["user_id"], "order_accepted", "接单成功",
+                   f"你已接下订单 {order_id}，请前往查看取餐凭证并按时送达。", order_id)
             order["taker_id"] = student["user_id"]
             payload = ok({
                 "order_id": order_id,
@@ -1831,7 +2207,10 @@ async def add_supplement(appeal_id: str, request: Request):
 @app.get("/api/v1/notifications")
 def list_notifications(request: Request, is_read: bool | None = None, page: int = 1, page_size: int = 20):
     student = current_student(request)
-    rows = query("SELECT * FROM notify_log WHERE receiver_id=? ORDER BY created_at DESC", (student["user_id"],))
+    rows = query(
+        "SELECT * FROM notify_log WHERE receiver_id=? ORDER BY created_at DESC, rowid DESC",
+        (student["user_id"],),
+    )
     unread = sum(1 for r in rows if not r["is_read"])
     items = []
     for r in rows:
@@ -1860,18 +2239,28 @@ def list_notifications(request: Request, is_read: bool | None = None, page: int 
 async def read_notifications(request: Request):
     student = current_student(request)
     body = await read_json(request)
+    has_mark_all = "mark_all" in body and body.get("mark_all") is not None
+    has_ids = "notification_ids" in body and body.get("notification_ids") is not None
+    if has_mark_all == has_ids:
+        raise ApiError(422, 10015, "notification_ids 与 mark_all 须二选一且不能同时传入")
     updated = 0
-    if body.get("mark_all") is True:
-        updated = query_one("SELECT COUNT(*) AS n FROM notify_log WHERE receiver_id=? AND is_read=0", (student["user_id"],))["n"]
+    if has_mark_all:
+        if body.get("mark_all") is not True:
+            raise ApiError(422, 10015, "mark_all 须为 true")
+        updated = query_one(
+            "SELECT COUNT(*) AS n FROM notify_log WHERE receiver_id=? AND is_read=0",
+            (student["user_id"],),
+        )["n"]
         execute("UPDATE notify_log SET is_read=1 WHERE receiver_id=?", (student["user_id"],))
-    elif body.get("notification_ids"):
-        for nid in body.get("notification_ids") or []:
+    else:
+        raw_ids = body.get("notification_ids")
+        if not isinstance(raw_ids, list) or not raw_ids or not all(isinstance(x, str) and x.strip() for x in raw_ids):
+            raise ApiError(422, 10015, "notification_ids 须为非空通知 ID 字符串数组")
+        for nid in dict.fromkeys(x.strip() for x in raw_ids):
             updated += execute(
                 "UPDATE notify_log SET is_read=1 WHERE notify_id=? AND receiver_id=? AND is_read=0",
                 (nid, student["user_id"]),
             ).rowcount
-    else:
-        raise ApiError(422, 10015, "notification_ids 与 mark_all 须二选一")
     unread = query_one("SELECT COUNT(*) AS n FROM notify_log WHERE receiver_id=? AND is_read=0", (student["user_id"],))["n"]
     return ok({"updated_count": updated, "unread_count": unread})
 
@@ -2319,18 +2708,13 @@ async def admin_adjust(request: Request):
 
 
 # ---------------------------------------------------------------------------
-# 后台任务：超时关闭扫描
+# 后台任务：超时关闭扫描与异步补偿重试
 # ---------------------------------------------------------------------------
 async def timeout_worker():
     while True:
         try:
-            with transaction() as conn:
-                rows = conn.execute(
-                    "SELECT * FROM take_order WHERE status='pending_accept' AND accept_deadline<=?",
-                    (iso(),),
-                ).fetchall()
-                for row in rows:
-                    close_timeout_order(conn, dict(row))
+            expire_due_orders()
+            process_async_tasks()
         except Exception:
             pass
         await asyncio.sleep(5)
