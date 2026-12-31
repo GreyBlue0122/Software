@@ -2,6 +2,46 @@ const STATUS = {
   pending_accept: "待接单", accepted: "已接单", picked_up: "已取餐", delivered: "已送达",
   appealing: "申诉中", completed: "已完成", closed: "已关闭", withdrawn: "已撤回",
 };
+const ESCROW = {
+  pending_freeze: "待冻结",
+  freeze_failed: "冻结失败",
+  frozen: "已冻结",
+  frozen_pending_arbitration: "冻结待裁定",
+  settled: "已解冻结算",
+  refunded: "已原路退回",
+};
+const NOTIFY_TYPE_LABEL = {
+  order_accepted: "接单通知",
+  picked_up: "取餐通知",
+  delivered: "送达通知",
+  timeout_closed: "超时关闭提示",
+  appeal_and_resolution: "申诉与裁定通知",
+  withdrawal_result: "提现结果通知",
+};
+const OPERATOR_TYPE_LABEL = {
+  student: "学生",
+  admin: "管理员",
+  system: "系统",
+};
+const GROUP_STATUS_OPTIONS = {
+  in_progress: [
+    { value: "", label: "全部" },
+    { value: "pending_accept", label: "待接单" },
+    { value: "accepted", label: "已接单" },
+    { value: "picked_up", label: "已取餐" },
+  ],
+  pending_confirmation: [
+    { value: "", label: "全部" },
+    { value: "delivered", label: "已送达" },
+    { value: "appealing", label: "申诉中" },
+  ],
+  history: [
+    { value: "", label: "全部" },
+    { value: "completed", label: "已完成" },
+    { value: "closed", label: "已关闭" },
+    { value: "withdrawn", label: "已撤回" },
+  ],
+};
 const state = {
   token: localStorage.getItem("ssd_token") || "",
   me: null,
@@ -11,7 +51,38 @@ const state = {
   poolSort: "remaining_time_asc",
   orderPerspective: "published",
   orderGroup: "in_progress",
+  orderStatusFilter: "",
+  inboxFilter: "all",
+  lastNotifiedId: null,
 };
+let pageTimer = null;
+
+function clearPageTimers() {
+  if (pageTimer !== null) {
+    clearInterval(pageTimer);
+    pageTimer = null;
+  }
+}
+
+function updateInboxBadge(unreadCount) {
+  const inbox = document.querySelector('#tabs button[data-tab="inbox"]');
+  if (inbox) inbox.textContent = unreadCount ? `消息 ${unreadCount}` : "消息";
+}
+
+function formatTs(ts) {
+  return String(ts || "").replace("T", " ").slice(0, 19);
+}
+
+function statusTagClass(status) {
+  if (status === "completed") return "tag green";
+  if (status === "closed" || status === "withdrawn" || status === "appealing") return "tag red";
+  return "tag";
+}
+
+function notifyChannelText(n) {
+  if (n.channel === "wechat_subscribe") return "微信订阅消息";
+  return "站内信降级";
+}
 
 const $ = (id) => document.getElementById(id);
 const app = $("app");
@@ -308,14 +379,20 @@ async function renderBind() {
 }
 
 function logout() {
+  clearPageTimers();
   state.token = "";
   state.me = null;
   state.tab = "pool";
+  state.view = "login";
+  state.orderId = null;
+  state.lastNotifiedId = null;
   localStorage.removeItem("ssd_token");
+  updateInboxBadge(0);
   renderLogin();
 }
 
 async function renderTab() {
+  clearPageTimers();
   showTabs(true);
   if (state.tab === "pool") return renderPool();
   if (state.tab === "publish") return renderPublish();
@@ -325,6 +402,8 @@ async function renderTab() {
 }
 
 async function renderPool() {
+  clearPageTimers();
+  state.view = "pool";
   setHeader("本楼待接", `${state.me.building_name} · 仅显示报酬 / 楼层 / 剩余时间`);
   try {
     const data = await api(`/api/v1/orders/pool?sort=${state.poolSort}`);
@@ -349,6 +428,8 @@ async function renderPool() {
 }
 
 async function openPreview(orderId) {
+  clearPageTimers();
+  state.view = "preview";
   try {
     const o = await api(`/api/v1/orders/${orderId}/preview`);
     showTabs(false);
@@ -671,46 +752,142 @@ async function renderPublish() {
 }
 
 async function renderOrders() {
-  setHeader("我的订单", "进行中 / 待确认 / 已终结");
+  clearPageTimers();
+  state.view = "orders";
+  setHeader("我的订单", "进行中 / 待确认 / 已终结（以服务端状态为准）");
   try {
-    const data = await api(`/api/v1/orders/mine?perspective=${state.orderPerspective}&status_group=${state.orderGroup}`);
+    const params = new URLSearchParams({
+      perspective: state.orderPerspective,
+      status_group: state.orderGroup,
+    });
+    if (state.orderStatusFilter) params.set("status", state.orderStatusFilter);
+    const data = await api(`/api/v1/orders/mine?${params.toString()}`);
+    const counts = data.group_counts || { in_progress: 0, pending_confirmation: 0, history: 0 };
+    const subOpts = GROUP_STATUS_OPTIONS[state.orderGroup] || [];
     app.innerHTML = `
-      <div class="chips">
-        <button data-p="published" class="${state.orderPerspective === "published" ? "active" : ""}">我发布的</button>
-        <button data-p="accepted" class="${state.orderPerspective === "accepted" ? "active" : ""}">我接的</button>
+      <div class="row" style="margin-bottom:8px">
+        <div class="chips" style="margin-bottom:0">
+          <button data-p="published" class="${state.orderPerspective === "published" ? "active" : ""}">我发布的</button>
+          <button data-p="accepted" class="${state.orderPerspective === "accepted" ? "active" : ""}">我接的</button>
+        </div>
+        <button class="btn ghost btn-sm" id="refreshOrders">刷新状态</button>
       </div>
       <div class="chips">
-        <button data-g="in_progress" class="${state.orderGroup === "in_progress" ? "active" : ""}">进行中</button>
-        <button data-g="pending_confirmation" class="${state.orderGroup === "pending_confirmation" ? "active" : ""}">待确认</button>
-        <button data-g="history" class="${state.orderGroup === "history" ? "active" : ""}">已终结</button>
+        <button data-g="in_progress" class="${state.orderGroup === "in_progress" ? "active" : ""}">进行中 (${counts.in_progress || 0})</button>
+        <button data-g="pending_confirmation" class="${state.orderGroup === "pending_confirmation" ? "active" : ""}">待确认 (${counts.pending_confirmation || 0})</button>
+        <button data-g="history" class="${state.orderGroup === "history" ? "active" : ""}">已终结 (${counts.history || 0})</button>
+      </div>
+      <div class="quick-chips" style="margin:0 0 10px">
+        ${subOpts.map((opt) => `<button type="button" data-st="${opt.value}" class="${state.orderStatusFilter === opt.value ? "active" : ""}">${opt.label}</button>`).join("")}
       </div>
       ${data.items.length ? data.items.map((o) => `
-        <div class="card" data-open="${o.order_id}">
-          <div class="row"><b>${STATUS[o.status]}</b><span class="money" style="font-size:16px">¥${esc(o.reward_amount)}</span></div>
-          <p class="muted">${esc(o.building_name)} · ${esc(o.fund_status_summary)} · ${esc(o.last_status_changed_at.replace("T", " ").slice(0, 19))}</p>
-          ${o.remaining_seconds != null ? `<p>剩余 ${remainText(o.remaining_seconds)}</p>` : ""}
+        <div class="card order-card" data-open="${esc(o.order_id)}">
+          <div class="row">
+            <div>
+              <span class="${statusTagClass(o.status)}">${esc(STATUS[o.status] || o.status)}</span>
+              ${o.readonly ? `<span class="tag tag-readonly">只读</span>` : ""}
+            </div>
+            <span class="money" style="font-size:16px">¥${esc(o.reward_amount)}</span>
+          </div>
+          <p class="muted" style="margin:8px 0 4px">${esc(o.building_name)} · 目标 ${esc(o.target_floor || "-")} 层 · ${esc(o.fund_status_summary)}</p>
+          <p class="muted" style="margin:0">最近变更：${esc(formatTs(o.last_status_changed_at))}</p>
+          ${o.remaining_seconds != null ? `<p class="countdown-line" data-remain="${Number(o.remaining_seconds)}">接单剩余：${remainText(o.remaining_seconds)}</p>` : ""}
         </div>`).join("") : `<div class="empty">这一组暂时没有订单</div>`}
     `;
-    document.querySelectorAll("[data-p]").forEach((btn) => btn.onclick = () => { state.orderPerspective = btn.dataset.p; renderOrders(); });
-    document.querySelectorAll("[data-g]").forEach((btn) => btn.onclick = () => { state.orderGroup = btn.dataset.g; renderOrders(); });
+    $("refreshOrders").onclick = renderOrders;
+    document.querySelectorAll("[data-p]").forEach((btn) => btn.onclick = () => {
+      state.orderPerspective = btn.dataset.p;
+      state.orderStatusFilter = "";
+      renderOrders();
+    });
+    document.querySelectorAll("[data-g]").forEach((btn) => btn.onclick = () => {
+      state.orderGroup = btn.dataset.g;
+      state.orderStatusFilter = "";
+      renderOrders();
+    });
+    document.querySelectorAll("[data-st]").forEach((btn) => btn.onclick = () => {
+      state.orderStatusFilter = btn.dataset.st;
+      renderOrders();
+    });
     document.querySelectorAll("[data-open]").forEach((el) => el.onclick = () => openOrder(el.dataset.open));
+
+    const countdownEls = Array.from(document.querySelectorAll("[data-remain]"));
+    if (countdownEls.length) {
+      let syncing = false;
+      pageTimer = setInterval(() => {
+        let hitZero = false;
+        countdownEls.forEach((el) => {
+          const next = Math.max(0, Number(el.dataset.remain) - 1);
+          el.dataset.remain = String(next);
+          el.textContent = next > 0 ? `接单剩余：${remainText(next)}` : "正在向服务端同步最新状态...";
+          if (next === 0) hitZero = true;
+        });
+        if (hitZero && !syncing) {
+          syncing = true;
+          clearPageTimers();
+          renderOrders();
+        }
+      }, 1000);
+    }
   } catch (e) { toast(e.message); }
 }
 
+function buildOrderStepper(status) {
+  const normalSteps = [
+    { key: "pending_accept", label: "待接单" },
+    { key: "accepted", label: "已接单" },
+    { key: "picked_up", label: "已取餐" },
+    { key: "delivered", label: "已送达" },
+    { key: "completed", label: "已完成" },
+  ];
+  if (status === "closed" || status === "withdrawn") {
+    return `<div class="stepper">
+      <div class="step done"><span class="dot"></span><span>待接单</span></div>
+      <div class="step current danger"><span class="dot"></span><span>${STATUS[status]}</span></div>
+    </div>`;
+  }
+  const idxMap = { pending_accept: 0, accepted: 1, picked_up: 2, delivered: 3, appealing: 3, completed: 4 };
+  const activeIdx = idxMap[status] ?? 0;
+  return `<div class="stepper">
+    ${normalSteps.map((s, i) => {
+      const cls = i < activeIdx ? "done" : (i === activeIdx ? "current" : "");
+      return `<div class="step ${cls}"><span class="dot"></span><span>${s.label}</span></div>`;
+    }).join("")}
+  </div>${status === "appealing" ? `<p class="hint-text" style="color:var(--danger);margin-top:6px">当前处于「申诉中」，悬赏冻结待裁定，暂停结算</p>` : ""}`;
+}
+
 async function openOrder(orderId) {
+  clearPageTimers();
   try {
     const o = await api(`/api/v1/orders/${orderId}`);
     state.orderId = orderId;
+    state.view = "detail";
     showTabs(false);
     setHeader("订单详情", o.order_id);
     const f = o.fulfillment || {};
     const isPub = o.role === "publisher";
     const isTaker = o.role === "taker";
     const photo = await authUrl(o.delivery_photo_url);
+    const fundText = o.fund_status_summary || o.settlement_status || ESCROW[o.escrow_status] || "尚未结算";
     app.innerHTML = `<div class="card">
-      <div class="row"><b>${STATUS[o.status]}</b><span class="money">¥${esc(o.reward_amount)}</span></div>
-      <p class="muted">${esc(o.building_name)} · ${esc(o.settlement_status || "尚未结算")}</p>
-      ${o.remaining_seconds != null ? `<p>接单剩余 ${remainText(o.remaining_seconds)}</p>` : ""}
+      <div class="row">
+        <div>
+          <span class="${statusTagClass(o.status)}">${esc(STATUS[o.status] || o.status)}</span>
+          ${o.readonly ? `<span class="tag tag-readonly">已终结 · 只读</span>` : ""}
+        </div>
+        <span class="money">¥${esc(o.reward_amount)}</span>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <p class="muted" style="margin:0">${esc(o.building_name)} · ${esc(fundText)}</p>
+        <button class="btn ghost btn-sm" id="refreshOrder">刷新状态</button>
+      </div>
+      <p class="muted" style="margin:4px 0 0">最近变更：${esc(formatTs(o.last_status_changed_at || o.published_at))}</p>
+      ${o.status === "closed" ? `<div class="warn-box">暂无人接单，请下楼自取（冻结悬赏已原路退回可用余额）</div>` : ""}
+      ${o.status === "withdrawn" ? `<div class="readonly-banner">订单已撤回，悬赏不扣费${o.escrow_status === "refunded" ? "，已原路退回可用余额" : "，退款处理中"}</div>` : ""}
+      ${o.readonly && o.status === "completed" ? `<div class="readonly-banner">订单已终结（${esc(fundText)}），详情为只读历史记录</div>` : ""}
+      ${o.remaining_seconds != null ? `<p class="countdown-line" id="detailCountdown" data-remain="${Number(o.remaining_seconds)}">接单剩余：${remainText(o.remaining_seconds)}</p>` : ""}
+      ${buildOrderStepper(o.status)}
+      <hr class="divider" />
       ${f.pickup_point ? `<p>取餐点：${esc(f.pickup_point)}</p>` : `<p class="muted">取餐点接单前隐藏</p>`}
       ${f.pickup_proof ? `<p>取餐凭证：${esc(f.pickup_proof)}</p>` : `<p class="muted">取餐凭证接单前隐藏</p>`}
       ${f.dorm_room ? `<p>寝室号：${esc(f.dorm_room)}</p>` : `<p>目标楼层：${esc(f.target_floor || "-")} 层（完整寝室号接单前隐藏）</p>`}
@@ -720,31 +897,127 @@ async function openOrder(orderId) {
     <div class="card">
       <b>状态时间轴</b>
       <div class="timeline">
-        ${o.status_timeline.map((n) => `<div><b>${STATUS[n.to_status] || n.to_status}</b><div class="muted">${esc(n.created_at.replace("T", " ").slice(0, 19))} · ${esc(n.remark || "")}</div></div>`).join("")}
+        ${(o.status_timeline || []).map((n) => {
+          const fromTxt = n.from_status ? `${STATUS[n.from_status] || n.from_status} → ` : "";
+          const toTxt = STATUS[n.to_status] || n.to_status;
+          const opType = OPERATOR_TYPE_LABEL[n.operator_type] || n.operator_type;
+          const opWho = n.operator_masked && n.operator_masked !== opType ? `${opType}（${n.operator_masked}）` : opType;
+          return `<div>
+            <b>${esc(fromTxt + toTxt)}</b>
+            <div class="muted">${esc(formatTs(n.created_at))} · 操作人：${esc(opWho)}</div>
+            ${n.remark ? `<div class="muted">${esc(n.remark)}</div>` : ""}
+          </div>`;
+        }).join("")}
       </div>
     </div>
-    <div class="card actions" id="orderActions"></div>
+    <div class="card actions hidden" id="orderActions"></div>
+    <div class="card hidden" id="inlineConfirm"></div>
     <div class="actions"><button class="btn ghost" id="backList">返回</button></div>`;
+    $("refreshOrder").onclick = () => openOrder(orderId);
     const box = $("orderActions");
+    const confirmBox = $("inlineConfirm");
+    let hasActions = false;
     const add = (label, cls, fn) => {
+      hasActions = true;
       const b = document.createElement("button");
       b.className = "btn " + cls;
       b.textContent = label;
       b.onclick = fn;
       box.appendChild(b);
     };
-    if (isPub && o.status === "pending_accept") add("撤回需求", "secondary", () => act(`/api/v1/orders/${orderId}/withdraw`, "已撤回并退回悬赏"));
+    const hideConfirm = () => {
+      confirmBox.classList.add("hidden");
+      confirmBox.innerHTML = "";
+    };
+    if (isPub && o.status === "pending_accept") {
+      add("撤回需求", "secondary", () => {
+        const withdrawKey = idem();
+        confirmBox.classList.remove("hidden");
+        confirmBox.innerHTML = `
+          <b>确认撤回这笔待接需求？</b>
+          <p class="muted">仅「待接单」可撤回，撤回后移出本楼待接池，悬赏 ¥${esc(o.reward_amount)} 将原路退回可用余额，不扣费。</p>
+          <label for="withdrawReason">撤回原因（选填，最多 500 字）</label>
+          <textarea id="withdrawReason" maxlength="500" placeholder="例如：临时决定自己下楼取餐"></textarea>
+          <div class="actions">
+            <button class="btn danger" id="confirmWithdrawBtn">确认撤回并退回悬赏</button>
+            <button class="btn secondary" id="cancelInlineBtn">取消</button>
+          </div>`;
+        $("cancelInlineBtn").onclick = hideConfirm;
+        $("confirmWithdrawBtn").onclick = async () => {
+          const btn = $("confirmWithdrawBtn");
+          btn.disabled = true;
+          try {
+            const reason = $("withdrawReason").value.trim();
+            const res = await api(`/api/v1/orders/${orderId}/withdraw`, {
+              method: "POST",
+              headers: { "Idempotency-Key": withdrawKey },
+              body: JSON.stringify(reason ? { reason } : {}),
+            });
+            toast(res.refund_status === "processing" ? "需求已撤回，悬赏将原路退回" : "需求已撤回，悬赏已原路退回");
+            await refreshMe();
+            openOrder(orderId);
+          } catch (e) {
+            toast(e.message);
+            btn.disabled = false;
+          }
+        };
+      });
+    }
     if (isTaker && o.status === "accepted") {
       add("标记已取餐", "", () => act(`/api/v1/orders/${orderId}/pickup`, "已取餐"));
       add("放弃回池", "secondary", () => act(`/api/v1/orders/${orderId}/abandon`, "已放弃"));
     }
     if (isTaker && o.status === "picked_up") add("上传送达照片并标记已送达", "", () => deliver(orderId));
     if (isPub && o.status === "delivered") {
-      add("确认收货并结算", "", () => act(`/api/v1/orders/${orderId}/confirm-receipt`, "已确认收货，报酬已到账"));
+      add("确认收货并结算", "", () => {
+        const confirmKey = idem();
+        confirmBox.classList.remove("hidden");
+        confirmBox.innerHTML = `
+          <b>确认已在寝室门口拿到外卖？</b>
+          <p class="muted">确认后将立即解冻 ¥${esc(o.reward_amount)} 全额划入代取同学账户（0 抽成），且不可撤销。若没送到门口或送错餐，请改用「发起申诉」。</p>
+          <div class="actions">
+            <button class="btn" id="confirmReceiptBtn">确认收货并立即结算</button>
+            <button class="btn secondary" id="cancelInlineBtn">再核对一下</button>
+          </div>`;
+        $("cancelInlineBtn").onclick = hideConfirm;
+        $("confirmReceiptBtn").onclick = async () => {
+          const btn = $("confirmReceiptBtn");
+          btn.disabled = true;
+          try {
+            await api(`/api/v1/orders/${orderId}/confirm-receipt`, {
+              method: "POST",
+              headers: { "Idempotency-Key": confirmKey },
+              body: "{}",
+            });
+            toast("已确认收货，报酬已全额解冻入账");
+            await refreshMe();
+            openOrder(orderId);
+          } catch (e) {
+            toast(e.message);
+            btn.disabled = false;
+          }
+        };
+      });
       add("没送到 / 送错餐，发起申诉", "danger", () => appealForm(orderId));
     }
     if ((isPub || isTaker) && (o.status === "appealing" || o.appeal_summary)) add("查看申诉", "secondary", () => showAppeal(orderId));
+    if (hasActions) box.classList.remove("hidden");
     $("backList").onclick = () => { state.tab = "orders"; renderTab(); };
+
+    const detailCountdown = $("detailCountdown");
+    if (detailCountdown) {
+      pageTimer = setInterval(() => {
+        const next = Math.max(0, Number(detailCountdown.dataset.remain) - 1);
+        detailCountdown.dataset.remain = String(next);
+        if (next > 0) {
+          detailCountdown.textContent = `接单剩余：${remainText(next)}`;
+        } else {
+          detailCountdown.textContent = "已到达接单时限，正在同步服务端状态...";
+          clearPageTimers();
+          openOrder(orderId);
+        }
+      }, 1000);
+    }
   } catch (e) { toast(e.message); }
 }
 
@@ -847,20 +1120,68 @@ async function showAppeal(orderId) {
 }
 
 async function renderInbox() {
-  setHeader("消息", "订阅消息失败时降级为站内信");
+  clearPageTimers();
+  state.view = "inbox";
+  setHeader("消息", "订阅消息未授权或失败时自动降级站内信");
   try {
-    const data = await api("/api/v1/notifications");
+    const queryStr = state.inboxFilter === "unread" ? "?is_read=false" : (state.inboxFilter === "read" ? "?is_read=true" : "");
+    const data = await api(`/api/v1/notifications${queryStr}`);
+    updateInboxBadge(data.unread_count);
+    if (data.items && data.items.length && state.inboxFilter !== "read") {
+      const firstUnread = data.items.find((n) => !n.is_read);
+      if (firstUnread) state.lastNotifiedId = firstUnread.notification_id;
+    }
     app.innerHTML = `
-      <div class="row" style="margin-bottom:10px"><span class="muted">未读 ${data.unread_count}</span><button class="btn secondary" id="readAll" style="width:auto">全部已读</button></div>
+      <div class="row" style="margin-bottom:8px">
+        <div class="chips" style="margin-bottom:0">
+          <button data-if="all" class="${state.inboxFilter === "all" ? "active" : ""}">全部</button>
+          <button data-if="unread" class="${state.inboxFilter === "unread" ? "active" : ""}">仅未读</button>
+          <button data-if="read" class="${state.inboxFilter === "read" ? "active" : ""}">已读</button>
+        </div>
+        <button class="btn secondary btn-sm" id="readAll" ${data.unread_count ? "" : "disabled"}>全部已读</button>
+      </div>
+      <p class="muted" style="margin:0 0 10px">当前未读 ${data.unread_count} 条</p>
       ${data.items.length ? data.items.map((n) => `
-        <div class="card" data-jump="${esc(n.order_id || "")}">
-          <div class="row"><b>${esc(n.title)}</b>${n.is_read ? "" : `<span class="tag red">未读</span>`}</div>
-          <p>${esc(n.content)}</p>
-          <p class="muted">${esc(n.created_at.replace("T", " ").slice(0, 19))} · 站内信降级</p>
-        </div>`).join("") : `<div class="empty">暂无通知</div>`}
+        <div class="card order-card" data-nid="${esc(n.notification_id)}" data-read="${n.is_read ? "1" : "0"}" data-jump="${esc(n.order_id || "")}">
+          <div class="row">
+            <div>
+              <span class="tag ${n.type === "timeout_closed" ? "red" : (n.type === "order_accepted" ? "green" : "")}">${esc(NOTIFY_TYPE_LABEL[n.type] || n.type)}</span>
+              ${n.is_read ? "" : `<span class="tag red">未读</span>`}
+            </div>
+            <span class="muted" style="font-size:11px">${esc(notifyChannelText(n))}</span>
+          </div>
+          <p style="margin:8px 0 4px"><b>${esc(n.title)}</b></p>
+          <p style="margin:0 0 6px">${esc(n.content)}</p>
+          <p class="muted" style="margin:0;font-size:12px">${esc(formatTs(n.created_at))}${n.order_id ? " · 点击查看订单" : ""}</p>
+        </div>`).join("") : `<div class="empty">暂无符合条件的通知</div>`}
     `;
-    $("readAll").onclick = async () => { await api("/api/v1/notifications/read", { method: "POST", body: JSON.stringify({ mark_all: true }) }); renderInbox(); };
-    document.querySelectorAll("[data-jump]").forEach((el) => el.onclick = () => { if (el.dataset.jump) openOrder(el.dataset.jump); });
+    document.querySelectorAll("[data-if]").forEach((btn) => btn.onclick = () => {
+      state.inboxFilter = btn.dataset.if;
+      renderInbox();
+    });
+    $("readAll").onclick = async () => {
+      try {
+        await api("/api/v1/notifications/read", { method: "POST", body: JSON.stringify({ mark_all: true }) });
+        toast("已全部标记为已读");
+        renderInbox();
+      } catch (e) { toast(e.message); }
+    };
+    document.querySelectorAll("[data-nid]").forEach((el) => el.onclick = async () => {
+      const nid = el.dataset.nid;
+      const isRead = el.dataset.read === "1";
+      const jumpOrderId = el.dataset.jump;
+      if (!isRead) {
+        try {
+          const res = await api("/api/v1/notifications/read", {
+            method: "POST",
+            body: JSON.stringify({ notification_ids: [nid] }),
+          });
+          updateInboxBadge(res.unread_count);
+        } catch (_) {}
+      }
+      if (jumpOrderId) openOrder(jumpOrderId);
+      else renderInbox();
+    });
   } catch (e) { toast(e.message); }
 }
 
@@ -975,7 +1296,7 @@ document.querySelectorAll("#tabs button").forEach((btn) => {
 });
 
 setInterval(() => {
-  if (state.token && state.me && state.me.binding_completed && state.tab === "pool" && !$("tabs").classList.contains("hidden") && state.view !== "detail") {
+  if (state.token && state.me && state.me.binding_completed && state.tab === "pool" && !$("tabs").classList.contains("hidden") && state.view === "pool") {
     if ($("title").textContent === "本楼待接") renderPool();
   }
 }, 3000);
@@ -985,7 +1306,17 @@ setInterval(async () => {
   if (!state.token || !state.me) return;
   try {
     const data = await api("/api/v1/notifications?is_read=false&page_size=1");
-    const inbox = document.querySelector('#tabs button[data-tab="inbox"]');
-    if (inbox) inbox.textContent = data.unread_count ? `消息 ${data.unread_count}` : "消息";
+    updateInboxBadge(data.unread_count);
+    const latest = data.items && data.items[0];
+    if (latest && latest.notification_id !== state.lastNotifiedId) {
+      const hadPrev = state.lastNotifiedId !== null;
+      state.lastNotifiedId = latest.notification_id;
+      if (hadPrev || latest.type === "order_accepted" || latest.type === "timeout_closed") {
+        toast(`新消息：${latest.title}`);
+      }
+      if (state.view === "inbox" && !$("tabs").classList.contains("hidden")) {
+        renderInbox();
+      }
+    }
   } catch (_) {}
 }, 5000);
