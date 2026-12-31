@@ -10,6 +10,12 @@ const ESCROW = {
   settled: "已解冻结算",
   refunded: "已原路退回",
 };
+const LEDGER_STATUS = {
+  received: "已到账",
+  frozen: "冻结中",
+  frozen_pending_arbitration: "冻结待裁定",
+  in_progress: "履约中",
+};
 const NOTIFY_TYPE_LABEL = {
   order_accepted: "接单通知",
   picked_up: "取餐通知",
@@ -1282,10 +1288,10 @@ async function renderIncome() {
       <p>冻结待裁定 ¥${esc(data.summary.frozen_pending_arbitration_total)}</p>
     </div>
     <div class="card"><b>履约中（不计入金额）</b>
-      ${(data.in_progress_orders || []).map((o) => `<p>${esc(o.order_id)} · ${STATUS[o.status]} · ¥${esc(o.reward_amount)}</p>`).join("") || "<p class='muted'>无</p>"}
+      ${(data.in_progress_orders || []).map((o) => `<p>${esc(o.order_id)} · ${STATUS[o.status]} · ¥${esc(o.reward_amount)} · ${esc(o.updated_at)}</p>`).join("") || "<p class='muted'>无</p>"}
     </div>
     <div class="card"><b>台账明细</b>
-      ${data.items.map((i) => `<p>${esc(i.order_id)} · ${esc(i.building_name)} · ${esc(i.ledger_status)} · ¥${esc(i.reward_amount)}</p>`).join("") || "<p class='muted'>暂无代取记录</p>"}
+      ${data.items.map((i) => `<p>${esc(i.order_id)} · ${esc(i.building_name)} · ${esc(LEDGER_STATUS[i.ledger_status] || i.ledger_status)} · ¥${esc(i.reward_amount)} · ${esc(i.updated_at)}</p>`).join("") || "<p class='muted'>暂无代取记录</p>"}
     </div>
     <div class="actions"><button class="btn ghost" id="backMe">返回我的</button></div>`;
   $("backMe").onclick = renderMe;

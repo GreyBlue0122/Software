@@ -70,3 +70,10 @@ python -m uvicorn main:app --host 127.0.0.1 --port 8080
 cd prototype/backend
 python test_contract.py
 ```
+
+US-01～US-20 验收回归：
+
+```powershell
+cd prototype/backend
+python -m pytest -q
+```

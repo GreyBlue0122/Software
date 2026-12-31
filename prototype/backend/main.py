@@ -79,6 +79,7 @@ INT_STR_RE = re.compile(r"^[+-]?\d+$")
 VALID_ORDER_STATUSES = set(STATUS_LABEL.keys())
 VALID_STATUS_GROUPS = {"in_progress", "pending_confirmation", "history"}
 VALID_PERSPECTIVES = {"published", "accepted"}
+VALID_LEDGER_STATUSES = {"received", "frozen", "frozen_pending_arbitration", "in_progress"}
 ASYNC_TASK_MAX_ATTEMPTS = 5
 
 
@@ -1503,6 +1504,8 @@ async def pickup_order(order_id: str, request: Request):
         if not row:
             raise ApiError(404, 10100, "订单不存在")
         order = dict(row)
+        if order["building_id"] != student["building_id"]:
+            raise ApiError(403, 20110, "不能操作其他楼栋的订单")
         if order["taker_id"] != student["user_id"]:
             raise ApiError(403, 20113, "只有接单人可以标记已取餐")
         if order["status"] == "picked_up":
@@ -1521,10 +1524,13 @@ async def pickup_order(order_id: str, request: Request):
         if order["status"] != "accepted":
             raise ApiError(409, 30007, f"当前状态为 {order['status']}，不能标记已取餐")
         ts = iso()
-        conn.execute(
-            "UPDATE take_order SET status='picked_up', last_status_changed_at=? WHERE order_id=?",
-            (ts, order_id),
-        )
+        changed = conn.execute(
+            """UPDATE take_order SET status='picked_up', last_status_changed_at=?
+               WHERE order_id=? AND taker_id=? AND status='accepted'""",
+            (ts, order_id, student["user_id"]),
+        ).rowcount
+        if changed != 1:
+            raise ApiError(409, 30007, "订单状态已变化，请刷新后重试")
         log = add_status_log(conn, order_id, "accepted", "picked_up", "student", student["user_id"], "代取方已取餐")
         notify(conn, order["publisher_id"], "picked_up", "外卖已取餐",
                f"订单 {order_id} 已取餐，正在上楼。", order_id)
@@ -1537,19 +1543,31 @@ async def pickup_order(order_id: str, request: Request):
 async def deliver_order(order_id: str, request: Request):
     student = current_student(request, bound=True)
     key = require_idempotency(request)
-    cached = load_idempotency(student["user_id"], f"deliver:{order_id}", key)
-    if cached:
-        return cached
     body = await read_json(request)
-    photo = require_owned_file((body.get("delivery_photo_url") or "").strip(), student["user_id"], "delivery_photo")
-    remark = (body.get("remark") or "").strip() or "已送达寝室门口"
+    raw_photo = body.get("delivery_photo_url")
+    if not isinstance(raw_photo, str):
+        raise ApiError(422, 10008, "送达照片地址须为本人上传的站内文件")
+    photo = require_owned_file(raw_photo.strip(), student["user_id"], "delivery_photo")
+    raw_remark = body.get("remark")
+    if raw_remark is None:
+        remark = "已送达寝室门口"
+    elif not isinstance(raw_remark, str):
+        raise ApiError(422, 10003, "送达备注须为字符串")
+    else:
+        remark = raw_remark.strip() or "已送达寝室门口"
     if len(remark) > 500:
         raise ApiError(422, 10003, "送达备注不能超过 500 字")
+    req_hash = hash_request_payload({"order_id": order_id, "delivery_photo_url": photo, "remark": remark})
+    cached = load_idempotency(student["user_id"], f"deliver:{order_id}", key, req_hash)
+    if cached:
+        return cached
     with transaction() as conn:
         row = conn.execute("SELECT * FROM take_order WHERE order_id=?", (order_id,)).fetchone()
         if not row:
             raise ApiError(404, 10100, "订单不存在")
         order = dict(row)
+        if order["building_id"] != student["building_id"]:
+            raise ApiError(403, 20110, "不能操作其他楼栋的订单")
         if order["taker_id"] != student["user_id"]:
             raise ApiError(403, 20113, "只有接单人可以标记已送达")
         if order["status"] == "delivered":
@@ -1560,16 +1578,18 @@ async def deliver_order(order_id: str, request: Request):
                 "delivered_at": order["last_status_changed_at"],
                 "escrow_status": "frozen",
             }, "订单已是已送达")
-            save_idempotency(conn, student["user_id"], f"deliver:{order_id}", key, payload)
+            save_idempotency(conn, student["user_id"], f"deliver:{order_id}", key, payload, req_hash)
             return payload
         if order["status"] != "picked_up":
             raise ApiError(409, 30008, f"当前状态为 {order['status']}，不能标记已送达")
         ts = iso()
-        conn.execute(
+        changed = conn.execute(
             """UPDATE take_order SET status='delivered', delivery_photo_url=?, last_status_changed_at=?
-               WHERE order_id=?""",
-            (photo, ts, order_id),
-        )
+               WHERE order_id=? AND taker_id=? AND status='picked_up'""",
+            (photo, ts, order_id, student["user_id"]),
+        ).rowcount
+        if changed != 1:
+            raise ApiError(409, 30008, "订单状态已变化，请刷新后重试")
         add_status_log(conn, order_id, "picked_up", "delivered", "student", student["user_id"], remark, photo)
         notify(conn, order["publisher_id"], "delivered", "外卖已送达门口",
                f"订单 {order_id} 已放到寝室门口，请及时取餐并确认收货。报酬仍处于冻结。", order_id)
@@ -1580,7 +1600,7 @@ async def deliver_order(order_id: str, request: Request):
             "delivered_at": ts,
             "escrow_status": "frozen",
         }, "已标记送达，等待确认收货")
-        save_idempotency(conn, student["user_id"], f"deliver:{order_id}", key, payload)
+        save_idempotency(conn, student["user_id"], f"deliver:{order_id}", key, payload, req_hash)
     return payload
 
 
@@ -1588,53 +1608,85 @@ async def deliver_order(order_id: str, request: Request):
 async def abandon_order(order_id: str, request: Request):
     student = current_student(request, bound=True)
     key = require_idempotency(request)
-    cached = load_idempotency(student["user_id"], f"abandon:{order_id}", key)
+    body = await read_optional_json(request)
+    raw_reason = body.get("reason")
+    if raw_reason is None:
+        reason = ""
+    elif not isinstance(raw_reason, str):
+        raise ApiError(422, 10001, "放弃原因须为字符串")
+    else:
+        reason = raw_reason.strip()
+        if len(reason) > 500:
+            raise ApiError(422, 10001, "放弃原因不能超过 500 字")
+    req_hash = hash_request_payload({"order_id": order_id, "reason": reason})
+    cached = load_idempotency(student["user_id"], f"abandon:{order_id}", key, req_hash)
     if cached:
         return cached
-    body = {}
-    try:
-        body = await read_json(request)
-    except Exception:
-        body = {}
     with transaction() as conn:
         row = conn.execute("SELECT * FROM take_order WHERE order_id=?", (order_id,)).fetchone()
         if not row:
             raise ApiError(404, 10100, "订单不存在")
         order = dict(row)
+        if order["building_id"] != student["building_id"]:
+            raise ApiError(403, 20110, "不能操作其他楼栋的订单")
         if order["taker_id"] != student["user_id"]:
             raise ApiError(403, 20113, "只有接单人可以放弃")
         if order["status"] != "accepted":
             raise ApiError(409, 30009, "已取餐后不能放弃，请继续送达或等待申诉裁定")
         ts = iso()
         if remaining_seconds(order["accept_deadline"]) <= 0:
-            conn.execute(
-                "UPDATE take_order SET status='closed', taker_id=NULL, last_status_changed_at=? WHERE order_id=?",
-                (ts, order_id),
-            )
+            changed = conn.execute(
+                """UPDATE take_order SET status='closed', taker_id=NULL, last_status_changed_at=?
+                   WHERE order_id=? AND taker_id=? AND status='accepted'""",
+                (ts, order_id, student["user_id"]),
+            ).rowcount
+            if changed != 1:
+                raise ApiError(409, 30009, "订单状态已变化，请刷新后重试")
             add_status_log(conn, order_id, "accepted", "closed", "student", student["user_id"], "放弃时已过时限，系统关闭")
-            refund_publisher(conn, order, "放弃时已超时，悬赏原路退回")
+            refund_status = "refunded"
+            external_refund_no = None
+            try:
+                external_refund_no = refund_publisher(conn, order, "放弃时已超时，悬赏原路退回")
+            except PaymentChannelError as exc:
+                refund_status = "processing"
+                enqueue_async_task(
+                    conn, "refund_retry", order_id,
+                    {"order_id": order_id, "remark": "放弃时已超时，异步重试退回悬赏"},
+                    last_error=str(exc),
+                )
+                _audit_in_tx(
+                    conn, "system", "system", "refund_reconcile_diff", order_id,
+                    request.url.path, f"放弃时退款通道失败已入重试队列：{exc}",
+                )
             notify(conn, order["publisher_id"], "timeout_closed", "暂无人接单，请下楼自取",
-                   f"订单 {order_id} 已关闭，悬赏已退回。请下楼自取。", order_id)
+                   f"订单 {order_id} 已关闭，悬赏已退回。请下楼自取。" if refund_status == "refunded"
+                   else f"订单 {order_id} 已关闭，悬赏将原路退回。请下楼自取。", order_id)
             payload = ok({
                 "order_id": order_id,
                 "result_status": "closed",
                 "remaining_seconds": None,
                 "operated_at": ts,
-            }, "已过时限，订单关闭并退回悬赏")
+                "refund_status": refund_status,
+                "external_refund_no": external_refund_no,
+            }, "已过时限，订单关闭并退回悬赏" if refund_status == "refunded"
+               else "已过时限，订单关闭，悬赏将原路退回")
         else:
-            conn.execute(
-                "UPDATE take_order SET status='pending_accept', taker_id=NULL, last_status_changed_at=? WHERE order_id=?",
-                (ts, order_id),
-            )
+            changed = conn.execute(
+                """UPDATE take_order SET status='pending_accept', taker_id=NULL, last_status_changed_at=?
+                   WHERE order_id=? AND taker_id=? AND status='accepted'""",
+                (ts, order_id, student["user_id"]),
+            ).rowcount
+            if changed != 1:
+                raise ApiError(409, 30009, "订单状态已变化，请刷新后重试")
             add_status_log(conn, order_id, "accepted", "pending_accept", "student", student["user_id"],
-                           body.get("reason") or "接单人放弃，订单回池")
+                           reason or "接单人放弃，订单回池")
             payload = ok({
                 "order_id": order_id,
                 "result_status": "pending_accept",
                 "remaining_seconds": remaining_seconds(order["accept_deadline"]),
                 "operated_at": ts,
             }, "已放弃，订单重新进入本楼待接池")
-        save_idempotency(conn, student["user_id"], f"abandon:{order_id}", key, payload)
+        save_idempotency(conn, student["user_id"], f"abandon:{order_id}", key, payload, req_hash)
     return payload
 
 
@@ -1787,6 +1839,8 @@ def income_ledger(
     page_size: int = 20,
 ):
     student = current_student(request, bound=True)
+    if ledger_status and ledger_status not in VALID_LEDGER_STATUSES:
+        raise ApiError(422, 10001, "ledger_status 须为 received、frozen、frozen_pending_arbitration 或 in_progress")
     rows = query("SELECT * FROM take_order WHERE taker_id=? ORDER BY published_at DESC", (student["user_id"],))
     received = frozen = arbitration = 0
     items = []
@@ -1801,12 +1855,13 @@ def income_ledger(
         building = building_of(order["building_id"])
         if order["status"] in {"accepted", "picked_up"}:
             item_status = "in_progress"
-            in_progress.append({
-                "order_id": order["order_id"],
-                "status": order["status"],
-                "reward_amount": cents_to_yuan(order["reward_cents"]),
-                "updated_at": order["last_status_changed_at"],
-            })
+            if not ledger_status or ledger_status == "in_progress":
+                in_progress.append({
+                    "order_id": order["order_id"],
+                    "status": order["status"],
+                    "reward_amount": cents_to_yuan(order["reward_cents"]),
+                    "updated_at": order["last_status_changed_at"],
+                })
         elif order["status"] == "delivered":
             item_status = "frozen"
             frozen += order["reward_cents"]
