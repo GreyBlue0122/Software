@@ -64,7 +64,14 @@ python -m uvicorn main:app --host 127.0.0.1 --port 8080
 7. 管理员停用某楼后，该楼不能新发布、新接单；已接单订单仍可取餐、送达、确认收货。
 8. 提现在钱包页先显示处理中，再分别模拟打款成功或失败冲正。
 
-契约回归：
+自动化回归测试使用 pytest 临时数据库和上传目录，不会重置演示数据库：
+
+```powershell
+cd prototype/backend
+python -m pytest -q
+```
+
+完整 API 契约回归需要先启动后端；脚本会调用演示数据重置接口，请只对可丢弃的演示环境运行：
 
 ```powershell
 cd prototype/backend
