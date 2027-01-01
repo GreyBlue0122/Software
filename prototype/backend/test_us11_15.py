@@ -1,4 +1,4 @@
-"""Concurrency regression checks for US-13 order acceptance."""
+"""Regression checks for US-13 order acceptance and US-15 pickup reporting."""
 
 from __future__ import annotations
 
@@ -124,3 +124,80 @@ def test_us13_concurrent_accept_only_assigns_one_taker(client: TestClient):
         (order_id,),
     )
     assert len(accept_logs) == 1
+
+
+def test_us15_pickup_is_taker_only_idempotent_and_visible_to_publisher(client: TestClient):
+    publisher = login_student(client, "20230001")
+    taker = login_student(client, "20230002")
+    published = client.post(
+        "/api/v1/orders",
+        json={
+            "pickup_point": "东门外卖柜",
+            "pickup_proof": "取餐码：3821",
+            "dorm_room": "408",
+            "target_floor": "4",
+            "reward_amount": "2.00",
+            "accept_time_limit_minutes": 15,
+        },
+        headers=auth_headers(publisher["access_token"], str(uuid.uuid4())),
+    )
+    assert published.status_code == 200, published.text
+    order_id = published.json()["data"]["order_id"]
+
+    accepted = client.post(
+        f"/api/v1/orders/{order_id}/accept",
+        json={},
+        headers=auth_headers(taker["access_token"], str(uuid.uuid4())),
+    )
+    assert accepted.status_code == 200, accepted.text
+
+    denied = client.post(
+        f"/api/v1/orders/{order_id}/pickup",
+        json={},
+        headers=auth_headers(publisher["access_token"], str(uuid.uuid4())),
+    )
+    assert denied.status_code == 403
+    assert denied.json()["code"] == 20113
+    assert db.query_one(
+        "SELECT status FROM take_order WHERE order_id=?",
+        (order_id,),
+    )["status"] == "accepted"
+
+    pickup_key = str(uuid.uuid4())
+    picked_up = client.post(
+        f"/api/v1/orders/{order_id}/pickup",
+        json={},
+        headers=auth_headers(taker["access_token"], pickup_key),
+    )
+    assert picked_up.status_code == 200, picked_up.text
+    pickup_data = picked_up.json()["data"]
+    assert pickup_data["status"] == "picked_up"
+    assert pickup_data["picked_up_at"]
+    pickup_log_id = pickup_data["status_log"]["log_id"]
+
+    retry = client.post(
+        f"/api/v1/orders/{order_id}/pickup",
+        json={},
+        headers=auth_headers(taker["access_token"], str(uuid.uuid4())),
+    )
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["data"]["status_log"]["log_id"] == pickup_log_id
+
+    publisher_detail = client.get(
+        f"/api/v1/orders/{order_id}",
+        headers={"Authorization": f"Bearer {publisher['access_token']}"},
+    ).json()["data"]
+    assert publisher_detail["status"] == "picked_up"
+    assert publisher_detail["last_status_changed_at"] == pickup_data["picked_up_at"]
+
+    pickup_logs = db.query(
+        "SELECT * FROM status_log WHERE order_id=? AND to_status='picked_up'",
+        (order_id,),
+    )
+    pickup_notifications = db.query(
+        """SELECT * FROM notify_log
+           WHERE order_id=? AND receiver_id='stu_zhang' AND type='picked_up'""",
+        (order_id,),
+    )
+    assert len(pickup_logs) == 1
+    assert len(pickup_notifications) == 1
