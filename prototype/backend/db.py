@@ -345,12 +345,17 @@ def seed_if_empty() -> None:
         )
 
 
-def reset_database() -> None:
+def close_connection() -> None:
     global _conn
     with _lock:
         if _conn is not None:
             _conn.close()
             _conn = None
+
+
+def reset_database() -> None:
+    close_connection()
+    with _lock:
         if DB_PATH.exists():
             DB_PATH.unlink()
         wal = Path(str(DB_PATH) + "-wal")

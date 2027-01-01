@@ -18,13 +18,6 @@ import db  # noqa: E402
 import main  # noqa: E402
 
 
-@pytest.fixture()
-def client():
-    db.reset_database()
-    with TestClient(main.app) as test_client:
-        yield test_client
-
-
 def auth_headers(token: str, idem_key: str | None = None) -> dict[str, str]:
     headers = {"Authorization": f"Bearer {token}"}
     if idem_key is not None:
