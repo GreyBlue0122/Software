@@ -1,0 +1,50 @@
+@startuml sequence-design-field-visibility
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 180
+skinparam defaultFontName "Microsoft YaHei"
+
+title 设计级顺序图 — US-24 取餐凭证与寝室号分级可见
+
+actor "同楼学生乙" as Peer
+actor "接单人甲" as Taker
+participant "OrderHandler" as H
+participant "OrderQueryService" as QS
+participant "AuthService" as Auth
+participant "OrderRepository" as R
+participant "AuditLogger" as Audit
+database "MySQL" as DB
+
+== 待接单：非发布人只能看到脱敏字段 ==
+Peer -> H : GET /api/v1/orders/pool 或 /preview
+H -> QS : listPool / preview(viewer_id, order_id)
+QS -> Auth : 校验已认证、已绑定、同楼
+QS -> R : 查询订单
+R -> DB : 读取订单
+QS -> QS : 裁剪字段：只保留报酬、楼层、剩余时间
+QS --> H : 不含 pickup_proof / dorm_room / phone
+H --> Peer : 200 脱敏结果
+
+== 已接单：仅当前接单人可见原文 ==
+Taker -> H : GET /api/v1/orders/{id}
+H -> QS : getDetail(taker_id, order_id)
+QS -> R : 读取订单与当前 taker_id
+alt viewer 是当前接单人或发布人
+  QS --> H : 返回取餐点、凭证、完整寝室号
+  H --> Taker : 200 完整履约信息
+else viewer 是同楼其他学生
+  QS -> Audit : 记录非参与方查看
+  QS --> H : 敏感字段置空，仅保留楼层等公开字段
+  H --> Peer : 200 脱敏详情
+else viewer 跨楼
+  QS -> Audit : 记录跨楼越权
+  QS --> H : 403，不返回任何订单字段
+end
+
+note over QS
+  放弃回池后，原接单人立即失去凭证和寝室号可见权。
+  管理员查看申诉证据时走管理端接口，不走学生端脱敏视图。
+  前端隐藏不能替代服务端裁剪。
+end note
+@enduml

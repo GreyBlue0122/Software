@@ -56,12 +56,45 @@ const state = {
   lastNotifiedId: null,
 };
 let pageTimer = null;
+const POOL_POLL_MS = 2000;
+let poolPollTimer = null;
+let poolFetchInFlight = false;
+let poolBackoffMs = POOL_POLL_MS;
+let poolPullStartY = null;
 
 function clearPageTimers() {
   if (pageTimer !== null) {
     clearInterval(pageTimer);
     pageTimer = null;
   }
+  stopPoolPolling();
+}
+
+function poolPageActive() {
+  return Boolean(
+    state.token && state.me && state.me.binding_completed
+    && state.tab === "pool" && state.view === "pool"
+    && $("tabs") && !$("tabs").classList.contains("hidden")
+    && document.visibilityState === "visible"
+  );
+}
+
+function stopPoolPolling() {
+  if (poolPollTimer !== null) {
+    clearTimeout(poolPollTimer);
+    poolPollTimer = null;
+  }
+}
+
+function schedulePoolPolling(delay = poolBackoffMs) {
+  stopPoolPolling();
+  if (!poolPageActive()) return;
+  poolPollTimer = setTimeout(async () => {
+    poolPollTimer = null;
+    if (!poolPageActive()) return;
+    if (!poolFetchInFlight) await refreshPoolQuiet();
+    schedulePoolPolling();
+  }, delay);
 }
 
 function updateInboxBadge(unreadCount) {
@@ -401,13 +434,9 @@ async function renderTab() {
   return renderMe();
 }
 
-async function renderPool() {
-  clearPageTimers();
-  state.view = "pool";
-  setHeader("本楼待接", `${state.me.building_name} · 仅显示报酬 / 楼层 / 剩余时间`);
-  try {
-    const data = await api(`/api/v1/orders/pool?sort=${state.poolSort}`);
-    app.innerHTML = `
+function paintPool(data) {
+  app.innerHTML = `
+      <p class="muted" id="poolPullHint">下拉刷新 · 前台每 2 秒自动更新</p>
       <div class="chips">
         <button data-sort="remaining_time_asc" class="${state.poolSort === "remaining_time_asc" ? "active" : ""}">剩余时间</button>
         <button data-sort="reward_desc" class="${state.poolSort === "reward_desc" ? "active" : ""}">报酬优先</button>
@@ -421,10 +450,46 @@ async function renderPool() {
           <div class="actions"><button class="btn ${o.is_own_order ? "secondary" : ""}" data-preview="${o.order_id}">${o.is_own_order ? "查看自己的单" : "查看并接单"}</button></div>
         </div>`).join("") : `<div class="empty">本楼暂无待接需求。没人发单或没人接单都是正常状态。</div>`}
     `;
-    document.querySelectorAll("[data-sort]").forEach((btn) => btn.onclick = () => { state.poolSort = btn.dataset.sort; renderPool(); });
-    $("refreshPool").onclick = renderPool;
-    document.querySelectorAll("[data-preview]").forEach((btn) => btn.onclick = () => openPreview(btn.dataset.preview));
-  } catch (e) { toast(e.message); }
+  document.querySelectorAll("[data-sort]").forEach((btn) => btn.onclick = () => { state.poolSort = btn.dataset.sort; renderPool(); });
+  $("refreshPool").onclick = renderPool;
+  document.querySelectorAll("[data-preview]").forEach((btn) => btn.onclick = () => openPreview(btn.dataset.preview));
+}
+
+async function refreshPoolQuiet() {
+  if (poolFetchInFlight) return;
+  poolFetchInFlight = true;
+  try {
+    const data = await api(`/api/v1/orders/pool?sort=${state.poolSort}`);
+    poolBackoffMs = POOL_POLL_MS;
+    if (poolPageActive()) paintPool(data);
+  } catch (_) {
+    poolBackoffMs = Math.min(poolBackoffMs * 2, 16000);
+  } finally {
+    poolFetchInFlight = false;
+  }
+}
+
+async function renderPool() {
+  clearPageTimers();
+  state.view = "pool";
+  setHeader("本楼待接", `${state.me.building_name} · 仅显示报酬 / 楼层 / 剩余时间`);
+  if (poolFetchInFlight) {
+    schedulePoolPolling();
+    return;
+  }
+  poolFetchInFlight = true;
+  try {
+    const data = await api(`/api/v1/orders/pool?sort=${state.poolSort}`);
+    poolBackoffMs = POOL_POLL_MS;
+    paintPool(data);
+    schedulePoolPolling();
+  } catch (e) {
+    toast(e.message);
+    poolBackoffMs = Math.min(poolBackoffMs * 2, 16000);
+    schedulePoolPolling();
+  } finally {
+    poolFetchInFlight = false;
+  }
 }
 
 async function openPreview(orderId) {
@@ -1295,11 +1360,29 @@ document.querySelectorAll("#tabs button").forEach((btn) => {
   btn.onclick = () => { state.tab = btn.dataset.tab; renderTab(); };
 });
 
-setInterval(() => {
-  if (state.token && state.me && state.me.binding_completed && state.tab === "pool" && !$("tabs").classList.contains("hidden") && state.view === "pool") {
-    if ($("title").textContent === "本楼待接") renderPool();
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") {
+    stopPoolPolling();
+    return;
   }
-}, 3000);
+  if (poolPageActive()) renderPool();
+});
+window.addEventListener("pageshow", () => {
+  if (poolPageActive()) renderPool();
+});
+app.addEventListener("touchstart", (ev) => {
+  if (!poolPageActive() || app.scrollTop > 0) return;
+  poolPullStartY = ev.touches[0].clientY;
+}, { passive: true });
+app.addEventListener("touchend", (ev) => {
+  if (poolPullStartY === null || !poolPageActive()) {
+    poolPullStartY = null;
+    return;
+  }
+  const delta = (ev.changedTouches[0].clientY - poolPullStartY);
+  poolPullStartY = null;
+  if (delta > 70) renderPool();
+}, { passive: true });
 
 boot();
 setInterval(async () => {

@@ -1,0 +1,40 @@
+@startuml appeal-arbitration-component
+skinparam shadowing false
+skinparam componentStyle rectangle
+skinparam defaultFontName "Microsoft YaHei"
+skinparam nodesep 55
+skinparam ranksep 48
+
+title 「顺手带」构件图 — 申诉与仲裁构件（US-22）
+
+package "申诉与仲裁构件" {
+  component "AppealHandler\n（学生/管理端申诉 API）" as H
+  component "AppealService\n（提交/补证/裁定）" as S
+  component "AppealRepository\n（appeal / supplement）" as R
+  component "IdempotencyGuard" as IG
+}
+
+component "OrderService" as OS
+component "EscrowService" as ES
+component "NotificationService" as N
+component "AuthService" as Auth
+component "TxManager" as TX
+database "MySQL" as DB
+
+H --> S
+S --> R
+S --> IG
+S --> TX
+S ..> Auth : 学生或管理员身份
+S ..> OS : mark_appealing / finish_arbitration
+S ..> ES : mark_pending_arbitration / resolve_arbitration
+S ..> N : 提交后异步通知双方
+R --> DB
+
+note bottom of S
+  申诉构件不直接改余额。
+  裁定必须在同一事务内完成：
+  申诉单终局、订单 completed、托管结算或退回。
+  已裁定申诉禁止二次裁定。
+end note
+@enduml

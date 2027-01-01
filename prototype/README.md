@@ -20,7 +20,7 @@
 | 管理端（独立登录） | `frontend/admin` |
 | 接口层 `/api/v1` `/api/v1/admin` `/api/v1/callbacks` | `backend/main.py` |
 | 认证与楼栋绑定 / 订单与履约 / 资金与钱包 / 申诉与仲裁 / 通知与消息 / 管理治理 | 同一后端按模块组织 |
-| 后台任务：超时关闭扫描 | 每 5 秒扫描到期「待接单」 |
+| 后台任务：超时关闭扫描 | 每 5 秒扫描到期「待接单」，关单提交后再写超时通知 |
 | 9 个核心实体 | `backend/db.py` |
 
 外部依赖在原型中的替代：
@@ -76,4 +76,5 @@ python -m pytest -q
 ```powershell
 cd prototype/backend
 python test_contract.py
+python -m pytest test_us01_05.py test_us06_10.py test_us21_25.py
 ```

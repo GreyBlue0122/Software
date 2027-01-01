@@ -287,6 +287,7 @@ CREATE INDEX IF NOT EXISTS idx_notify_receiver ON notify_log(receiver_id, create
 CREATE INDEX IF NOT EXISTS idx_async_task_due ON async_task(status, next_run_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_flow_external_txn ON fund_flow(external_txn_no) WHERE external_txn_no IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_withdraw_external_no ON withdraw(external_no) WHERE external_no IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_timeout_notify_once ON notify_log(order_id) WHERE type='timeout_closed' AND order_id IS NOT NULL;
 """
 
 

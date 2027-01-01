@@ -125,8 +125,16 @@ async function renderBuildings(main) {
     catch (e) { toast(e.message); }
   };
   document.querySelectorAll("[data-off]").forEach((btn) => btn.onclick = async () => {
-    try { await api(`/api/v1/admin/buildings/${btn.dataset.off}/disable`, { method: "POST", body: "{}" }); renderBuildings(main); }
-    catch (e) { toast(e.message); }
+    const reason = prompt("停用原因（可选）", "暂停本楼新代取");
+    if (reason === null) return;
+    try {
+      const data = await api(`/api/v1/admin/buildings/${btn.dataset.off}/disable`, {
+        method: "POST",
+        body: JSON.stringify({ reason }),
+      });
+      toast(`已停用，进行中 ${data.affected_in_progress_orders} 笔订单仍可履约`);
+      renderBuildings(main);
+    } catch (e) { toast(e.message); }
   });
   document.querySelectorAll("[data-edit]").forEach((btn) => btn.onclick = async () => {
     const name = prompt("新的楼栋名称", btn.dataset.name);

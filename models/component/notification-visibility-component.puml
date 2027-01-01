@@ -1,0 +1,41 @@
+@startuml notification-visibility-component
+skinparam shadowing false
+skinparam componentStyle rectangle
+skinparam defaultFontName "Microsoft YaHei"
+skinparam nodesep 55
+skinparam ranksep 48
+
+title 「顺手带」构件图 — 通知、字段分级与待接可见（US-23 / US-24 / US-25）
+
+package "通知与消息构件" {
+  component "NotificationHandler\n（API-26/27）" as NH
+  component "NotificationService" as NS
+  component "NotifyRepository\n（notify_log）" as NR
+  component "WeChatSubscribeAdapter" as WX
+  component "NotifyRetryJob" as NJ
+}
+
+package "订单查询侧" {
+  component "OrderQueryService\n（池/预览/详情裁剪）" as QS
+  component "OrderTimeoutJob\n（到期扫描）" as TJ
+}
+
+component "OrderService" as OS
+database "MySQL" as DB
+
+NH --> NS
+NS --> NR
+NS --> WX
+NJ --> NS
+TJ --> OS
+OS ..> NS : 关单提交后通知
+QS --> DB
+NR --> DB
+
+note bottom of QS
+  US-24：列表/预览永不返回取餐凭证和完整寝室号；
+  详情仅发布人、当前接单人、管理员可见履约原文。
+  US-25：池查询走 (building_id, status, deadline_at) 索引；
+  客户端前台 2 秒短轮询，保证发布后 3 秒内可见。
+end note
+@enduml

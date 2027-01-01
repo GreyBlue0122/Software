@@ -1,0 +1,58 @@
+@startuml sequence-design-building-whitelist
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 180
+skinparam defaultFontName "Microsoft YaHei"
+
+title 设计级顺序图 — US-21 维护楼栋白名单（API-30～API-33）
+
+actor "平台管理员" as Admin
+actor "本楼学生" as Student
+participant "AdminHandler" as AH
+participant "BuildingAdminService" as BS
+participant "AuthService" as Auth
+participant "BuildingRepository" as BR
+participant "OrderQueryService" as OQ
+participant "AuditLogger" as Audit
+participant "OrderHandler" as OH
+participant "OrderService" as OS
+database "MySQL" as DB
+
+== 停用楼栋 ==
+Admin -> AH : POST /api/v1/admin/buildings/{id}/disable
+AH -> Auth : 校验管理员令牌且账号启用
+Auth --> AH : admin_id
+AH -> BS : disable(building_id, admin_id, reason)
+BS -> BR : SELECT building FOR UPDATE
+BR -> DB : 读取当前状态
+alt 楼栋不存在
+  BS --> AH : 404
+else 已停用
+  BS --> AH : 200 返回当前停用结果（幂等）
+else 当前启用
+  BS -> BR : UPDATE building SET status='disabled', updated_at=NOW(3)\nWHERE id=? AND status='enabled'
+  BS -> OQ : countInflight(building_id)\naccepted/picked_up/delivered/appealing
+  BS -> Audit : 记录停用操作
+  BS --> AH : {status:disabled, affected_in_progress_orders:n}
+  AH --> Admin : 200 停用成功，存量订单继续履约
+end
+
+== 停用后拒绝新发布 / 新接单 ==
+Student -> OH : POST /api/v1/orders 或 /accept
+OH -> OS : publish / accept
+OS -> Auth : 读取绑定楼栋最新状态
+Auth -> DB : SELECT status FROM building WHERE id=?
+alt 楼栋 disabled
+  OS --> OH : 422 / 60001 当前楼栋未开放代取
+  OH --> Student : 拒绝新交易
+else 楼栋 enabled
+  OS -> OS : 继续原发布/接单流程
+end
+
+note over OS, DB
+  停用不扫描、不关闭 pending_accept 以外的存量订单。
+  已接单、已取餐、已送达、申诉中的订单仍可履约、确认、申诉和结算。
+  待接单若已过截止时间，仍由超时任务关闭，不因停用提前关单。
+end note
+@enduml

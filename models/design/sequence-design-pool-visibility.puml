@@ -1,0 +1,42 @@
+@startuml sequence-design-pool-visibility
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 180
+skinparam defaultFontName "Microsoft YaHei"
+
+title 设计级顺序图 — US-25 发布后 3 秒内进入本楼待接列表
+
+actor "委托学生" as Publisher
+actor "同楼代取学生" as Carrier
+participant "学生端待接页" as UI
+participant "OrderHandler" as H
+participant "OrderService" as OS
+participant "OrderQueryService" as QS
+database "MySQL" as DB
+
+Carrier -> UI : 打开本楼待接列表
+UI -> H : GET /api/v1/orders/pool
+H -> QS : listPool(building_id from JWT)
+QS -> DB : SELECT ... WHERE building_id=?\nAND status='pending_accept'\nAND deadline_at > NOW(3)\nORDER BY deadline_at ASC
+QS --> UI : 当前脱敏列表
+
+Publisher -> OS : T 时刻发布成功，订单进入 pending_accept
+OS -> DB : 提交订单事务
+
+loop 页面在前台，每 2 秒一次
+  UI -> H : GET /api/v1/orders/pool
+  H -> QS : listPool
+  QS -> DB : 走 (building_id, status, deadline_at) 索引
+  QS --> UI : 含新订单的脱敏列表
+end
+
+UI --> Carrier : T+3s 内看到报酬、楼层、剩余时间
+
+note over UI, DB
+  采用 ADR-005：前台 2 秒短轮询 + 进入页面立即刷新 + 下拉刷新。
+  不引入 WebSocket/SSE。
+  页面离开或切后台必须停止轮询。
+  已过截止时间但尚未被定时任务关闭的订单不得出现在列表中。
+end note
+@enduml

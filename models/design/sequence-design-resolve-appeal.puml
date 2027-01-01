@@ -1,0 +1,58 @@
+@startuml sequence-design-resolve-appeal
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 180
+skinparam defaultFontName "Microsoft YaHei"
+
+title 设计级顺序图 — US-22 申诉裁定（API-37）
+
+actor "平台管理员" as Admin
+participant "AdminHandler" as H
+participant "AppealService" as S
+participant "IdempotencyGuard" as IG
+participant "TxManager" as TX
+participant "AppealRepository" as AR
+participant "OrderService" as OS
+participant "EscrowService" as ES
+participant "AuditLogger" as Audit
+participant "NotificationService" as N
+database "MySQL" as DB
+
+Admin -> H : POST /api/v1/admin/appeals/{id}/resolve\nIdempotency-Key + {result, reason}
+H -> S : resolve(appeal_id, admin_id, result, reason, key)
+S -> TX : begin()
+S -> IG : begin(admin, "appeal.resolve", key)
+S -> AR : SELECT appeal FOR UPDATE
+AR -> DB : 读取申诉与关联订单
+
+alt 申诉已 resolved
+  S -> TX : rollback()
+  S --> H : 409 不可再次裁定
+else 证据不足且未要求补证
+  S --> H : 可先走 API-36，订单保持 appealing
+else 首次终局裁定
+  S -> AR : UPDATE appeal SET status='resolved',\nresolver_id, result, reason, resolved_at\nWHERE id=? AND status IN ('processing','awaiting_supplement')
+  alt result = pay_taker
+    S -> ES : resolve_arbitration(order_id, SETTLE_TO_TAKER)
+    ES -> DB : order_escrow frozen_pending_arbitration → settled\n代取方余额增加，写 unfreeze 流水
+  else result = refund_publisher
+    S -> ES : resolve_arbitration(order_id, REFUND_TO_PUBLISHER)
+    ES -> DB : order_escrow → refunded\n发布人余额退回，写 refund 流水
+    S -> Audit : 记录代取方违约惩罚事件
+  end
+  S -> OS : finish_arbitration(order_id, result)
+  OS -> DB : take_order appealing → completed，写 status_log
+  S -> IG : complete(200, response)
+  S -> TX : commit()
+  S -> N : 提交后通知双方裁定结果
+  S --> H : 裁定完成
+  H --> Admin : 200
+end
+
+note over S, DB
+  裁定理由必填。两种结果互斥。
+  订单、托管、流水、申诉单必须同事务提交。
+  通知失败不得回滚已落账结果。
+end note
+@enduml

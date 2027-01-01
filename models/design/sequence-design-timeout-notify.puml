@@ -1,0 +1,52 @@
+@startuml sequence-design-timeout-notify
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 180
+skinparam defaultFontName "Microsoft YaHei"
+
+title 设计级顺序图 — US-23 超时关闭后 1 分钟内通知（UC-11 / UC-16）
+
+participant "OrderTimeoutJob" as Job
+participant "OrderService" as OS
+participant "TxManager" as TX
+participant "OrderRepository" as R
+participant "EscrowService" as ES
+participant "NotificationService" as NS
+participant "WeChatSubscribeAdapter" as WX
+participant "NotifyRepository" as NR
+database "MySQL" as DB
+actor "委托学生" as User
+
+Job -> OS : expire_due_orders(clock.now)
+OS -> R : 扫描 pending_accept 且 deadline_at <= NOW(3)
+R -> DB : 按 (status, deadline_at) 取到期订单
+
+loop 逐笔处理
+  OS -> TX : begin()
+  OS -> R : UPDATE take_order SET status='closed'\nWHERE id=? AND status='pending_accept'\nAND deadline_at <= NOW(3)
+  alt affected_rows = 0
+    OS -> TX : rollback()
+  else 首次关闭成功
+    OS -> ES : refund(order_id)
+    ES -> DB : 托管 refunded，发布人余额退回，写 refund 流水
+    OS -> R : 写 status_log(system, closed)
+    OS -> TX : commit()
+    OS -> NS : notifyTimeoutClosed(publisher_id, order_id)
+    NS -> WX : 发送订阅消息「暂无人接单，请下楼自取」
+    alt 订阅成功
+      NS -> NR : notify_log(channel=wechat_subscribe, success)
+    else 未授权 / 次数用尽 / 网关失败
+      NS -> NR : notify_log(channel=in_app, degraded)\n并保留未读红点
+    end
+    NS --> User : 不晚于 deadline_at + 60s 可见提示
+  end
+end
+
+note over Job, NS
+  扫描周期建议 ≤ 10 秒，给通知留出余量。
+  关单与退款在同一事务；通知在提交后执行，失败不回滚关单。
+  同一订单的 timeout_closed 通知只保留一条有效记录。
+  测试通过可注入时钟，不依赖真实等待 15 分钟。
+end note
+@enduml
